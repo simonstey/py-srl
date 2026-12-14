@@ -140,7 +140,7 @@ def display_rules_detail(rule_set: RuleSet) -> None:
         else:
             head_branch.add("[dim](none)[/dim]")
 
-        body_branch = rule_tree.add("[bold yellow]Body Elements[/bold yellow]")
+        body_branch = rule_tree.add("WHERE GROUND" if rule.evalground else "WHERE")
         if rule.body and rule.body.elements:
             for element in rule.body.elements:
                 body_branch.add(format_body_element(element))
@@ -179,7 +179,7 @@ def format_body_element(element: Any) -> str:
         patterns = ", ".join(
             format_triple_pattern(p) for p in element.body_patterns if isinstance(p, TriplePattern)
         )
-        return f"[red]NOT:[/red] {{ {patterns} }}"
+        return str(element)
     return str(element)
 
 
@@ -208,7 +208,9 @@ def display_strata(strata: List[List[int]], rules: List[Rule], verbose: bool = F
             else:
                 summary = "[dim](no head templates)[/dim]"
 
-            rule_branch = stratum_branch.add(f"[yellow]Rule {rule_idx + 1}:[/yellow] {summary}")
+            rule_branch = stratum_branch.add(
+                f"[yellow]Rule {rule_idx + 1}:[/yellow] {'run-once' if rule.is_run_once() else 'general'} {summary}"
+            )
 
             if verbose and rule.body and rule.body.elements:
                 for element in rule.body.elements:
@@ -250,7 +252,9 @@ def display_evaluation_results(
         for triple, rule_idx, stratum in provenance[:50]:  # Limit to 50 for readability
             s, p, o = triple
             triple_str = f"{s} {p} {o}"
-            provenance_table.add_row(str(rule_idx + 1), str(stratum), triple_str)
+            provenance_table.add_row(
+                "DATA" if rule_idx < 0 else str(rule_idx + 1), str(stratum), triple_str
+            )
 
         if len(provenance) > 50:
             provenance_table.add_row("...", "...", f"[dim]({len(provenance) - 50} more)[/dim]")
