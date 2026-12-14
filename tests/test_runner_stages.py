@@ -52,13 +52,17 @@ def test_reporting_counts_official_cases_only() -> None:
     suite = Path(__file__).parent / "shacl12-test-suite"
     entries = runner.collect_tests(suite, True)
     results = [runner.TestResult(case, runner.TestOutcome.PASSED) for case in entries]
-    assert len(results) == 397
+    total = sum(runner.BASELINE["entries"].values())
+    assert len(results) > total, "the targeting extension entries are part of this run"
     markdown = runner.MarkdownReportGenerator()
     markdown.add_results(results)
-    assert markdown._counts() == (394, 0, 0)
+    assert markdown._counts() == (total, 0, 0)
     earl = runner.EARLReportGenerator()
     for result in results:
         earl.add_result(result)
-    assert set(earl.graph.objects(None, runner.EARL.test)) == {
+    graph = earl.graph
+    assert set(graph.objects(None, runner.EARL.test)) == {
         test.uri for test in entries if runner.official(test)
     }
+    assert set(graph.objects(None, runner.EARL.subject)) == {earl.project_uri}
+    assert set(graph.objects(None, runner.EARL.assertedBy)) == {earl.developer_uri}

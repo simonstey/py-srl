@@ -38,7 +38,8 @@ def main() -> None:
         else ROOT.parent / "shacl-rules/packages/srl-engine/dist/index.js"
     ).resolve()
     cases = runner.collect_tests(ROOT / "tests/shacl12-test-suite", False)
-    assert len(cases) == 394
+    total = sum(runner.BASELINE["entries"].values())
+    assert len(cases) == total
     inputs = [
         dict(
             rules=read(t.action or t.action_ruleset),
@@ -113,7 +114,7 @@ def main() -> None:
                 continue
             reason = "Graph mismatch " + out["result"][:150]
         failed.append(f"{t.name} {stage} (expected {expected}) {reason[:160]}")
-    print(dict(passed), sum(passed.values()), "/ 394")
+    print(dict(passed), sum(passed.values()), "/", total)
     for item in failed:
         print(item.replace("\n", " "))
     for (rules, goal), out in zip(goals, outputs[len(cases) :]):

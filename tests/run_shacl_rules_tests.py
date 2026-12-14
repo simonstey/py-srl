@@ -15,6 +15,7 @@ import argparse
 import base64
 import html as _html
 import json
+import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from rdflib import BNode, Graph, Literal, Namespace, URIRef
-from rdflib.namespace import DCTERMS, FOAF, RDF, XSD
+from rdflib.namespace import DCTERMS, RDF
 
 # Import the shacl-rules library
 from srl import (
@@ -41,10 +42,16 @@ from srl import (
     validate_rule_well_formedness,
 )
 
-REVISION = json.loads(Path(__file__).with_name("w3c-baseline.json").read_text(encoding="utf8"))[
-    "revision"
-]
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BASELINE_PATH = Path(__file__).with_name("w3c-baseline.json")
+LEDGER_PATH = Path(__file__).with_name("w3c-expected-failures.json")
+BASELINE = json.loads(BASELINE_PATH.read_text(encoding="utf8"))
+REVISION = BASELINE["revision"]
 UPSTREAM = "https://github.com/w3c/data-shapes/tree/" + REVISION
+# Official test IRIs share this base. The W3C report page strips it to form its test keys.
+TEST_BASE = "https://w3c.github.io/rdf-tests/sparql-rl/"
+# Where GitHub Pages publishes the report. Used as the base IRI when a report is read back.
+REPORT_IRI = "https://simonstey.github.io/py-srl/report.ttl"
 
 # Namespaces for EARL and test manifest
 EARL = Namespace("http://www.w3.org/ns/earl#")
@@ -125,6 +132,91 @@ OUTCOME_BADGE = {
 
 def official(test: TestEntry) -> bool:
     return test.test_type not in (TestType.TARGETING_EVAL, TestType.LEGACY)
+
+
+def wg_key(uri: object) -> str:
+    """The key the W3C report page uses for a test, for example ``syntax/test_1``."""
+    return str(uri).removeprefix(TEST_BASE)
+
+
+def portable(text: str) -> str:
+    """Replace this checkout's absolute path, so a published report never embeds it."""
+    for root in (REPO_ROOT.as_uri(), REPO_ROOT.as_posix(), str(REPO_ROOT)):
+        text = text.replace(root, ".")
+    return text
+
+
+def suite_url(revision: str) -> str:
+    return f"https://github.com/w3c/data-shapes/tree/{revision}/shacl12-test-suite/tests/sparql-rl"
+
+
+def load_expected_failures(path: Path = LEDGER_PATH) -> dict[str, dict[str, str]]:
+    """Known failures of official tests, keyed like ``syntax/test_1``."""
+    ledger: dict[str, dict[str, str]] = json.loads(path.read_text(encoding="utf8"))
+    for key, entry in ledger.items():
+        if not entry.get("reason"):
+            raise ValueError(f"Expected failure {key} needs a reason")
+    return ledger
+
+
+def gate(
+    results: List["TestResult"], expected: dict[str, dict[str, str]], complete: bool = True
+) -> List[str]:
+    """Problems that must fail a run. Empty when the failures match the ledger exactly.
+
+    An unlisted failure is a regression. A listed test that passes means the ledger is
+    out of date. With ``complete``, a listed key that did not run is stale.
+    """
+    ran = {wg_key(r.test.uri) for r in results if official(r.test)}
+    failed = {
+        wg_key(r.test.uri) for r in results if official(r.test) and r.outcome != TestOutcome.PASSED
+    }
+    problems = [f"unexpected failure: {key}" for key in sorted(failed - expected.keys())]
+    problems += [
+        f"unexpected pass: {key} is listed in {LEDGER_PATH.name}"
+        for key in sorted((expected.keys() & ran) - failed)
+    ]
+    if complete:
+        problems += [
+            f"stale entry: {key} in {LEDGER_PATH.name} is not in the suite"
+            for key in sorted(expected.keys() - ran)
+        ]
+    problems += [
+        f"failed outside the official suite: {r.test.name}"
+        for r in results
+        if not official(r.test) and r.outcome != TestOutcome.PASSED
+    ]
+    return problems
+
+
+def read_report(path: Path) -> tuple[dict[str, str], Optional[str]]:
+    """Outcome per test key, and the suite revision link, as recorded in an EARL report."""
+    graph = Graph().parse(path, format="turtle", publicID=REPORT_IRI)
+    outcomes: dict[str, str] = {}
+    for assertion, test in graph.subject_objects(EARL.test):
+        result = graph.value(assertion, EARL.result)
+        outcome = graph.value(result, EARL.outcome) if result is not None else None
+        outcomes[wg_key(test)] = (
+            str(outcome).removeprefix(str(EARL)) if outcome is not None else "untested"
+        )
+    source = graph.value(URIRef(REPORT_IRI), DCTERMS.source)
+    return outcomes, str(source) if source is not None else None
+
+
+def check_report(path: Path, results: List["TestResult"], suite_revision: str) -> List[str]:
+    """Differences between a committed EARL report and the results of this run."""
+    recorded, source = read_report(path)
+    current = {wg_key(r.test.uri): r.outcome.value for r in results if official(r.test)}
+    problems = []
+    if source != suite_url(suite_revision):
+        problems.append(f"{path} records suite {source}, this run used {suite_url(suite_revision)}")
+    for key in sorted(recorded.keys() | current.keys()):
+        if recorded.get(key) != current.get(key):
+            problems.append(
+                f"{path} is stale for {key}: report says {recorded.get(key, 'no data')}, "
+                f"this run says {current.get(key, 'not in the suite')}"
+            )
+    return problems
 
 
 class TestManifestParser:
@@ -224,7 +316,7 @@ class SHACLRulesTestRunner:
                 and isinstance(exc, negative[kind][1])
             ):
                 return TestResult(test, TestOutcome.PASSED)
-            return TestResult(test, TestOutcome.FAILED, f"{stage}: {exc}")
+            return TestResult(test, TestOutcome.FAILED, portable(f"{stage}: {exc}"))
         if kind in negative:
             return TestResult(test, TestOutcome.FAILED, f"{stage}: expected rejection")
         return TestResult(test, TestOutcome.PASSED)
@@ -268,137 +360,126 @@ class SHACLRulesTestRunner:
 
 
 class EARLReportGenerator:
-    """Generates EARL implementation reports in Turtle format."""
+    """Writes the EARL implementation report in the shape the W3C report page reads.
+
+    The W3C page (``shacl12-test-suite/reports-srl.js``) keys each assertion by its
+    ``earl:test`` IRI and reads the outcome, the result date and the subject's name,
+    homepage and description. Only official results are recorded: a result for a test
+    outside the suite shows up there as an unknown test.
+
+    The Turtle is written by hand, in manifest order and with one timestamp per run, so
+    that two runs with the same results differ only in that timestamp.
+    """
 
     def __init__(
         self,
-        project_name: str = "shacl-rules",
+        project_name: str = "shacl-rules (py-srl)",
         project_homepage: str = "https://github.com/simonstey/py-srl",
-        project_version: str = None,
+        project_version: Optional[str] = None,
         developer_name: str = "Simon Steyskal",
         developer_homepage: str = "https://github.com/simonstey",
+        distribution: str = "shacl-rules",
+        suite_revision: str = REVISION,
+        issued: Optional[datetime] = None,
     ):
         self.project_name = project_name
         self.project_homepage = project_homepage
         self.project_version = project_version or SRL_VERSION
         self.developer_name = developer_name
         self.developer_homepage = developer_homepage
+        self.distribution = distribution
+        self.suite_revision = suite_revision
+        self.issued = issued or self.run_timestamp()
+        self.project_uri = URIRef(project_homepage)
+        self.developer_uri = URIRef(developer_homepage)
+        self.results: List[TestResult] = []
 
-        self.graph = Graph()
-        self._bind_namespaces()
-        self._create_project_and_assertor()
-
-    def _bind_namespaces(self):
-        """Bind common namespaces."""
-        self.graph.bind("earl", EARL)
-        self.graph.bind("doap", DOAP)
-        self.graph.bind("foaf", FOAF)
-        self.graph.bind("dc", DCTERMS)
-        self.graph.bind("xsd", XSD)
-
-    def _create_project_and_assertor(self):
-        """Create the DOAP project and assertor information."""
-        # Record the exact language and test revisions with the project.
-        self.project_uri = URIRef(self.project_homepage + "#project")
-        self.graph.add((self.project_uri, DCTERMS.conformsTo, URIRef(UPSTREAM + "/sparql12-rl")))
-        self.graph.add(
-            (
-                self.project_uri,
-                DCTERMS.source,
-                URIRef(UPSTREAM + "/shacl12-test-suite/tests/sparql-rl"),
-            )
+    @staticmethod
+    def run_timestamp() -> datetime:
+        """The time of this run in UTC. ``SOURCE_DATE_EPOCH`` makes it reproducible."""
+        epoch = os.environ.get("SOURCE_DATE_EPOCH")
+        moment = (
+            datetime.fromtimestamp(int(epoch), timezone.utc)
+            if epoch
+            else datetime.now(timezone.utc)
         )
-        self.graph.add((self.project_uri, RDF.type, DOAP.Project))
-        self.graph.add((self.project_uri, RDF.type, EARL.TestSubject))
-        self.graph.add((self.project_uri, RDF.type, EARL.Software))
-        self.graph.add((self.project_uri, DOAP.name, Literal(self.project_name)))
-        self.graph.add((self.project_uri, DOAP.homepage, URIRef(self.project_homepage)))
-        self.graph.add((self.project_uri, DOAP.release, self._create_release()))
-        self.graph.add((self.project_uri, DOAP["programming-language"], Literal("Python")))
-        self.graph.add(
-            (
-                self.project_uri,
-                DOAP.description,
-                Literal("Python SPARQL 1.2 RL (SRL) Parser and Evaluation Engine"),
-            )
+        return moment.replace(microsecond=0)
+
+    def add_result(self, result: TestResult) -> None:
+        """Record an official result. Extension and legacy results are left out."""
+        if official(result.test):
+            self.results.append(result)
+
+    def turtle(self) -> str:
+        """The report as Turtle."""
+
+        def text(value: str) -> str:
+            return Literal(value).n3()
+
+        stamp = f'"{self.issued.strftime("%Y-%m-%dT%H:%M:%SZ")}"^^xsd:dateTime'
+        project = self.project_uri.n3()
+        developer = self.developer_uri.n3()
+        upstream = "https://github.com/w3c/data-shapes/tree/" + self.suite_revision
+        description = (
+            "Python SPARQL 1.2 RL parser, inference and query engine for RDFLib. "
+            f"Version {self.project_version}, run against the W3C SPARQL 1.2 RL test suite "
+            f"at https://github.com/w3c/data-shapes commit {self.suite_revision}."
         )
+        lines = [
+            "@prefix dct: <http://purl.org/dc/terms/> .",
+            "@prefix doap: <http://usefulinc.com/ns/doap#> .",
+            "@prefix earl: <http://www.w3.org/ns/earl#> .",
+            "@prefix foaf: <http://xmlns.com/foaf/0.1/> .",
+            "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .",
+            "",
+            f"<> foaf:primaryTopic {project} ;",
+            f"    foaf:maker {developer} ;",
+            f"    dct:title {text(self.project_name + ' SPARQL 1.2 RL EARL report')} ;",
+            f"    dct:issued {stamp} ;",
+            f"    dct:source <{suite_url(self.suite_revision)}> .",
+            "",
+            f"{project} a doap:Project, earl:TestSubject, earl:Software ;",
+            f"    doap:name {text(self.project_name)} ;",
+            f"    doap:description {text(description)} ;",
+            f"    doap:homepage {project} ;",
+            f"    doap:repository {project} ;",
+            f"    doap:bug-database <{self.project_homepage}/issues> ;",
+            "    doap:license <https://spdx.org/licenses/MIT> ;",
+            '    doap:programming-language "Python" ;',
+            f"    doap:developer {developer} ;",
+            f"    dct:conformsTo <{upstream}/sparql12-rl> ;",
+            "    doap:release [ a doap:Version ;",
+            f"        doap:name {text(self.distribution + ' ' + self.project_version)} ;",
+            f"        doap:revision {text(self.project_version)} ;",
+            f'        doap:created "{self.issued.date().isoformat()}"^^xsd:date ] .',
+            "",
+            f"{developer} a foaf:Person, earl:Assertor ;",
+            f"    foaf:name {text(self.developer_name)} ;",
+            f"    foaf:homepage {developer} .",
+        ]
+        for result in self.results:
+            info = f" ;\n        earl:info {text(result.message)}" if result.message else ""
+            lines += [
+                "",
+                "[ a earl:Assertion ;",
+                f"    earl:assertedBy {developer} ;",
+                f"    earl:subject {project} ;",
+                f"    earl:test {result.test.uri.n3()} ;",
+                "    earl:mode earl:automatic ;",
+                "    earl:result [ a earl:TestResult ;",
+                f"        earl:outcome earl:{result.outcome.value} ;",
+                f"        dct:date {stamp}{info} ] ] .",
+            ]
+        return "\n".join(lines) + "\n"
 
-        # Create developer
-        self.developer_uri = URIRef(self.developer_homepage)
-        self.graph.add((self.developer_uri, RDF.type, FOAF.Person))
-        self.graph.add((self.developer_uri, FOAF.name, Literal(self.developer_name)))
-        self.graph.add((self.developer_uri, FOAF.homepage, URIRef(self.developer_homepage)))
+    @property
+    def graph(self) -> Graph:
+        """The report parsed back, for queries. ``<>`` resolves to the published report."""
+        return Graph().parse(data=self.turtle(), format="turtle", publicID=REPORT_IRI)
 
-        # Link developer to project
-        self.graph.add((self.project_uri, DOAP.developer, self.developer_uri))
-
-        # Create assertor (the test runner itself)
-        self.assertor_uri = URIRef(self.project_homepage + "#test-runner")
-        self.graph.add((self.assertor_uri, RDF.type, EARL.Assertor))
-        self.graph.add((self.assertor_uri, RDF.type, EARL.Software))
-        self.graph.add((self.assertor_uri, DCTERMS.title, Literal("SPARQL-RL Test Runner")))
-        self.graph.add(
-            (
-                self.assertor_uri,
-                DCTERMS.description,
-                Literal("Automated test runner for W3C SPARQL 1.2 RL test suite"),
-            )
-        )
-
-    def _create_release(self) -> BNode:
-        """Create a DOAP Version node for the current release."""
-        release = BNode()
-        self.graph.add((release, RDF.type, DOAP.Version))
-        self.graph.add((release, DOAP.revision, Literal(self.project_version)))
-        self.graph.add(
-            (
-                release,
-                DOAP.created,
-                Literal(datetime.now(timezone.utc).date().isoformat(), datatype=XSD.date),
-            )
-        )
-        return release
-
-    def add_result(self, result: TestResult):
-        """Add a test result as an EARL assertion."""
-        if not official(result.test):
-            return
-        # Create assertion
-        assertion = BNode()
-        self.graph.add((assertion, RDF.type, EARL.Assertion))
-        self.graph.add((assertion, EARL.assertedBy, self.assertor_uri))
-        self.graph.add((assertion, EARL.subject, self.project_uri))
-        self.graph.add((assertion, EARL.test, result.test.uri))
-        self.graph.add((assertion, EARL.mode, EARL.automatic))
-
-        # Create test result
-        test_result = BNode()
-        self.graph.add((test_result, RDF.type, EARL.TestResult))
-
-        # Map outcome to EARL vocabulary
-        outcome_uri = EARL[result.outcome.value]
-        self.graph.add((test_result, EARL.outcome, outcome_uri))
-
-        # Add timestamp
-        self.graph.add(
-            (
-                test_result,
-                DCTERMS.date,
-                Literal(datetime.now(timezone.utc).isoformat(), datatype=XSD.dateTime),
-            )
-        )
-
-        # Add message if present
-        if result.message:
-            self.graph.add((test_result, DCTERMS.description, Literal(result.message)))
-
-        # Link result to assertion
-        self.graph.add((assertion, EARL.result, test_result))
-
-    def serialize(self, output_path: Path):
-        """Serialize the EARL report to a Turtle file."""
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(self.graph.serialize(format="turtle"))
+    def serialize(self, output_path: Path) -> None:
+        """Write the report with LF line endings on every platform."""
+        Path(output_path).write_text(self.turtle(), encoding="utf-8", newline="\n")
 
 
 def collect_source_snippets(runner: "SHACLRulesTestRunner", test: TestEntry) -> List[tuple]:
@@ -451,7 +532,7 @@ class MarkdownReportGenerator:
     def serialize(self, output_path: Path):
         passed, failed, other = self._counts()
         lines = [
-            f"# {self.project_name} — SPARQL 1.2 RL conformance report (11 December 2026, f8f2489a)",
+            f"# {self.project_name} — SPARQL 1.2 RL conformance report (11 December 2026, {REVISION[:8]})",
             "",
             f"Python implementation · {self.project_name} {self.project_version}",
             "",
@@ -1945,7 +2026,7 @@ class HtmlReportGenerator:
             f'<style>{self._CSS}{self._PG_CSS}</style></head><body><div class="wrap">',
             '<header class="top"><div class="brand">',
             f"<h1>{_html.escape(self.project_name)} "
-            '<span class="tag">SPARQL 1.2 RL · 11 December 2026 · f8f2489a</span></h1>',
+            f'<span class="tag">SPARQL 1.2 RL · 11 December 2026 · {REVISION[:8]}</span></h1>',
             f'<p class="sub">Conformance report · <a href="{UPSTREAM}/sparql12-rl">Draft</a> · '
             f'<a href="{UPSTREAM}/shacl12-test-suite/tests/sparql-rl">Test suite</a> · '
             f'<code style="overflow-wrap:anywhere">{REVISION}</code></p></div>',
@@ -2091,7 +2172,6 @@ Examples:
         "-o",
         "--output",
         type=Path,
-        required=True,
         help="Output path for the EARL report (Turtle format)",
     )
 
@@ -2127,7 +2207,7 @@ Examples:
         "--project-name",
         type=str,
         default="shacl-rules",
-        help="Project name for the EARL report",
+        help="Distribution name, used in report titles and the release name",
     )
 
     parser.add_argument(
@@ -2149,7 +2229,36 @@ Examples:
         action="store_true",
         help="Include separate legacy compatibility smoke test",
     )
+
+    parser.add_argument(
+        "--earl-name",
+        type=str,
+        default="shacl-rules (py-srl)",
+        help="Implementation name in the EARL report, shown as the column title by W3C",
+    )
+
+    parser.add_argument(
+        "--project-version",
+        type=str,
+        default=None,
+        help="Version to record in the reports (default: the installed srl version)",
+    )
+
+    parser.add_argument(
+        "--suite-revision",
+        type=str,
+        default=REVISION,
+        help="Upstream commit of the test suite being run (default: the pinned revision)",
+    )
+
+    parser.add_argument(
+        "--check",
+        type=Path,
+        help="Compare a committed EARL report with a fresh run instead of writing reports",
+    )
     args = parser.parse_args()
+    if (args.output is None) == (args.check is None):
+        parser.error("Supply exactly one of --output and --check")
 
     # Parse manifest(s)
     print("Parsing test manifest...")
@@ -2166,10 +2275,14 @@ Examples:
         print(f"Using manifest: {manifest_path}")
         print(f"Found {len(tests)} tests")
 
-    if args.test_suite_path.resolve() == Path(__file__).with_name("shacl12-test-suite").resolve():
+    bundled = (
+        args.test_suite_path.resolve() == Path(__file__).with_name("shacl12-test-suite").resolve()
+    )
+    if bundled:
         iris = [t.uri for t in tests if official(t)]
-        if len(iris) != 394 or len(set(iris)) != 394:
-            parser.error("Expected exactly 394 unique official test IRIs")
+        total = sum(BASELINE["entries"].values())
+        if len(iris) != total or len(set(iris)) != total:
+            parser.error(f"Expected exactly {total} unique official test IRIs")
     if args.include_legacy:
         source = Path(__file__).resolve().parents[1] / "examples/legacy/previous.srl"
         tests.append(
@@ -2204,13 +2317,20 @@ Examples:
 
     # Create EARL report generator
     report = EARLReportGenerator(
-        project_name=args.project_name,
+        project_name=args.earl_name,
         project_homepage=args.project_homepage,
+        project_version=args.project_version,
         developer_name=args.developer_name,
+        distribution=args.project_name,
+        suite_revision=args.suite_revision,
     )
 
-    md_report = MarkdownReportGenerator(project_name=args.project_name)
-    html_report = HtmlReportGenerator(project_name=args.project_name)
+    md_report = MarkdownReportGenerator(
+        project_name=args.project_name, project_version=args.project_version
+    )
+    html_report = HtmlReportGenerator(
+        project_name=args.project_name, project_version=args.project_version
+    )
     all_results: List[TestResult] = []
 
     # Run tests
@@ -2241,18 +2361,20 @@ Examples:
             if args.verbose:
                 print(f"CANT_TELL: {result.message}")
 
-    # Write report
-    report.serialize(args.output)
-    print(f"\nEARL report written to: {args.output}")
+    # Write the three reports, unless this run only checks a committed one
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        report.serialize(args.output)
+        print(f"\nEARL report written to: {args.output}")
 
-    md_path = args.output.with_suffix(".md")
-    html_path = args.output.with_suffix(".html")
-    md_report.add_results(all_results, runner=test_runner)
-    html_report.add_results(all_results, runner=test_runner)
-    md_report.serialize(md_path)
-    html_report.serialize(html_path)
-    print(f"Markdown report written to: {md_path}")
-    print(f"HTML report written to: {html_path}")
+        md_path = args.output.with_suffix(".md")
+        html_path = args.output.with_suffix(".html")
+        md_report.add_results(all_results, runner=test_runner)
+        html_report.add_results(all_results, runner=test_runner)
+        md_report.serialize(md_path)
+        html_report.serialize(html_path)
+        print(f"Markdown report written to: {md_path}")
+        print(f"HTML report written to: {html_path}")
 
     # Print summary
     print("\nTest Results Summary:")
@@ -2268,8 +2390,18 @@ Examples:
     print(f"  Untested:  {cant_tell}")
     print(f"  Total:     {len(tests)}")
 
-    # Exit with error code if any tests failed
-    if failed or cant_tell:
+    # The run passes only when the official failures match the ledger exactly.
+    ledger = load_expected_failures()
+    if ledger:
+        print(f"  Known failures listed in {LEDGER_PATH.name}: {len(ledger)}")
+    problems = gate(all_results, ledger, complete=bundled and args.test_type == "all")
+    if args.check:
+        problems += check_report(args.check, all_results, args.suite_revision)
+        if not problems:
+            print(f"\n{args.check} matches this run")
+    for problem in problems:
+        print(f"  {problem}", file=sys.stderr)
+    if problems:
         sys.exit(1)
 
 

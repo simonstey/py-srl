@@ -92,6 +92,7 @@ packages = ["src/srl"]
 [tool.pytest.ini_options]
 minversion = "7.0"
 addopts = "-ra -q --strict-markers"
+markers = ["w3c: official W3C SPARQL 1.2 RL test suite entries"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 log_cli = true
