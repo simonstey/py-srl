@@ -69,6 +69,7 @@ include = [
     "/scripts",
     "/docs/extensions.ttl",
     "/docs/migration.md",
+    "/docs/conformance.md",
     "/docs/shacl-core-support-matrix.md",
     "/README.md",
     "/USER_GUIDE.md",

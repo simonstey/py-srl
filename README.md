@@ -4,7 +4,7 @@
 
 Derive new RDF statements and query the resulting graph with **SPARQL 1.2 RL**. The Python package accepts RDFLib graphs and reads RDF 1.2 Turtle, including directional literals and triple terms.
 
-This checkout targets the [11 December 2026 Editor’s Draft](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl). The [conformance report](report.md) covers the 394 official cases at that revision. Open [report.html](report.html) locally for expandable inputs, inferred graphs and an offline playground.
+This checkout targets the [11 December 2026 Editor’s Draft](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/sparql12-rl). The [conformance report](report.md) covers the 394 official cases at that revision. Open [report.html](report.html) locally for expandable inputs, inferred graphs and an offline playground.
 
 ## Try it
 
@@ -57,4 +57,4 @@ uv run python scripts/check_browser.py tests/browser/srl-engine@0.2.0-rc.1.mjs
 uv run python scripts/check_wheel.py
 ```
 
-The report command produces EARL, Markdown and HTML from one execution. Only official entries appear in [EARL](report.ttl). The JavaScript comparison uses Node.js 22 and the same bundled engine as the playground. See [LICENSE](LICENSE) and the [W3C fixture metadata](tests/w3c-baseline.json).
+The report command produces EARL, Markdown and HTML from one execution. Only official entries appear in [EARL](report.ttl), which follows the format of the W3C implementation reports. See [conformance](docs/conformance.md) for the report, the release gate and the submission steps. The JavaScript comparison uses Node.js 22 and the same bundled engine as the playground. See [LICENSE](LICENSE) and the [W3C fixture metadata](tests/w3c-baseline.json).

@@ -4,7 +4,7 @@ This file provides guidance to Codex (claude.ai/code) when working with code in 
 
 ## What this is
 
-`shacl-rules` implements the [11 December 2026 SPARQL 1.2 RL Editor’s Draft](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl). Keep the Python package `srl`, CLI `srl`, distribution `shacl-rules` and `.srl` files. Use imports from `srl`.
+`shacl-rules` implements the [11 December 2026 SPARQL 1.2 RL Editor’s Draft](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/sparql12-rl). Keep the Python package `srl`, CLI `srl`, distribution `shacl-rules` and `.srl` files. Use imports from `srl`.
 
 ## Language and compatibility
 
@@ -25,7 +25,9 @@ uv run black --check src tests
 uv run isort --check-only src tests
 uv run mypy src
 uv build
-uv run python scripts/check_wheel.py
+uv run python scripts/check_wheel.py --conformance wheel-report
+uv run pytest -m w3c
+uv run python tests/run_shacl_rules_tests.py --check report.ttl
 uv run python tests/run_shacl_rules_tests.py -o report.ttl --include-extensions --include-legacy
 uv run python scripts/check_browser.py tests/browser/srl-engine@0.2.0-rc.1.mjs
 uv run srl parse examples/worked.srl
@@ -35,7 +37,16 @@ uv run srl infer examples/worked.srl examples/worked.ttl
 uv run srl query examples/worked.srl examples/worked.ttl --goal "{ ?n :concerns ?component }" --json
 ```
 
-Keep all 394 W3C entries at their intended validation stages. The root reports are canonical. See [the migration guide](docs/migration.md) for the pinned fixture update process, compatibility modes and browser build.
+Keep all 394 W3C entries at their intended validation stages. The root reports are canonical. See [the migration guide](docs/migration.md) for compatibility modes and the browser build, and [conformance](docs/conformance.md) for the W3C report format, the pin update, the release gate and the W3C submission.
+
+- The full pytest suite takes about 25 s. Run it whole.
+- The conformance runner with `-o` rewrites the tracked `report.ttl`, `report.md` and `report.html`. Run it only to regenerate them, and commit all three together. `--check report.ttl` verifies the committed report and writes nothing.
+- `report.ttl` must keep the shape the W3C report page reads. `tests/test_earl_contract.py` guards it. Official results only, manifest order, one timestamp per run.
+- A failing official test goes into `tests/w3c-expected-failures.json` with a reason, or gets fixed. The gate fails on an unlisted failure and on a listed test that passes.
+- Read counts and the pinned revision from `tests/w3c-baseline.json` (`runner.BASELINE`). Never hard-code them.
+- Releases: push a `v*` tag. `release.yml` runs the suite against the built wheel and prepares a draft release. PyPI upload and the W3C pull request are manual.
+- `scripts/check_browser.py` needs Node on PATH. `scripts/build_playground.py` needs a sibling `../shacl-rules` checkout. `scripts/sync_w3c.py` needs a `w3c/data-shapes` checkout.
+- `conformance-report.yml` runs these checks on every pull request, on Ubuntu and Windows.
 
 ## Architecture
 
@@ -46,6 +57,13 @@ Keep all 394 W3C entries at their intended validation stages. The root reports a
 - `rules.py` evaluates bodies in order using `solutions.py`, `expressions.py` and `aggregation.py`. Preserve mapping multiplicity and fresh blank nodes per solution.
 - `src/srl/rdf/adapter.py` bridges RDFLib and PyOxigraph. The RDF rule reader and writer are a project extension. Keep the historical namespace and add project terms under `srlx`.
 - `src/srl/cli` contains rich-click commands, JSON query results and diagnostic formatting.
+
+## Tracked and pinned files
+
+- `CLAUDE.md` is gitignored. `AGENTS.md` is its tracked twin. Mirror every edit.
+- `tests/shacl12-test-suite/tests/sparql-rl/**` is byte-exact (`-text`) and SHA-256 pinned in `tests/w3c-baseline.json`. Never edit or re-save those files. Refresh with `scripts/sync_w3c.py --write --revision <commit>`.
+- `tests/browser/*.mjs` is a generated bundle, also `-text`. Rebuild it with `scripts/build_playground.py`, never by hand.
+- Git tracks only allowlisted files under `docs/`. A new doc needs an entry in `.gitignore` and in the sdist `include` list in `pyproject.toml`.
 
 ## Conventions
 

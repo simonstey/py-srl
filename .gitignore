@@ -189,5 +189,6 @@ examples/*-out.ttl
 !/docs/shacl-core-support-matrix.md
 !/docs/extensions.ttl
 !/docs/migration.md
+!/docs/conformance.md
 /CLAUDE.md
 /tests/report.html

@@ -1,6 +1,6 @@
 # Migrating July 2026 rule documents
 
-The [11 December 2026 SPARQL 1.2 RL draft](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl) uses `application/sparql-rl`. The distribution, Python import, CLI and file suffix remain `shacl-rules`, `srl`, `srl` and `.srl`. Python 3.13 is the minimum version. PyOxigraph installs with the package.
+The [11 December 2026 SPARQL 1.2 RL draft](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/sparql12-rl) uses `application/sparql-rl`. The distribution, Python import, CLI and file suffix remain `shacl-rules`, `srl`, `srl` and `.srl`. Python 3.13 is the minimum version. PyOxigraph installs with the package.
 
 ## Compatibility window
 
@@ -53,11 +53,11 @@ The previous grammar, W3C tests and reports are preserved at `6029694`. Use a se
 With sibling checkouts of `w3c/data-shapes` and `shacl-rules`, run the following from py-srl.
 
 ```sh
-uv run python scripts/sync_w3c.py ../data-shapes --compare HEAD
+uv run python scripts/sync_w3c.py ../data-shapes --compare origin/gh-pages
 uv run python scripts/check_browser.py --export
 uv run python scripts/build_playground.py
 uv run python scripts/check_browser.py tests/browser/srl-engine@0.2.0-rc.1.mjs
 uv run python tests/run_shacl_rules_tests.py -o report.ttl --include-extensions --include-legacy
 ```
 
-The comparison reads git objects and exits nonzero on differences. Review the changed files before updating `REVISION` in `scripts/sync_w3c.py` and running it with `--write`. Review category counts and parser references separately. The export refreshes the companion Vitest vectors. Install the companion workspace dependencies with `npm ci` in that checkout before rebuilding the browser bundle. The embedded prerelease uses local sources and includes third-party notices. Publishing it is a separate release action.
+The comparison reads git objects and exits nonzero on differences. Review the changed files before pinning a commit with `--write --revision <commit>`, which also records the entry counts. Review parser references separately. See [conformance](conformance.md) for the whole procedure, the known-failure ledger and the release steps. The export refreshes the companion Vitest vectors. Install the companion workspace dependencies with `npm ci` in that checkout before rebuilding the browser bundle. The embedded prerelease uses local sources and includes third-party notices. Publishing it is a separate release action.
