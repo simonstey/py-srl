@@ -1,0 +1,20 @@
+PREFIX : <http://example/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+
+# R1
+RULE { ?x :exposedTo ?v } WHERE { ?x :hasVulnerability ?v }
+
+# R2
+RULE { ?x :exposedTo ?v } WHERE { ?x :dependsOn ?y . ?y :exposedTo ?v }
+
+# R3
+RULE { ?x :status :criticallyExposed }
+WHERE { ?x :exposedTo ?v . ?v :severity ?s . FILTER(?s >= 9.0) }
+
+# R4
+RULE { ?x :status :safeToDeploy }
+WHERE { ?x rdf:type :Component . NOT { ?x :status :criticallyExposed } }
+
+# R5
+RULE { [] rdf:type :Notification ; :concerns ?x }
+WHERE { ?x :status :criticallyExposed }
