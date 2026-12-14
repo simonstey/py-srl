@@ -7,7 +7,7 @@ product
 ## Users
 
 RDF / SHACL practitioners, spec authors, and W3C data-shapes contributors evaluating
-how faithfully `shacl-rules` (py-srl) implements the SHACL 1.2 Shape Rule Language.
+how faithfully `shacl-rules` (py-srl) implements the SPARQL 1.2 RL Editor’s Draft of 11 December 2026.
 Two contexts of use:
 
 - **Auditing conformance** — reading the generated implementation report to see which
@@ -21,14 +21,13 @@ The job: *trust the implementation, and reason about SRL without installing anyt
 
 ## Product Purpose
 
-`shacl-rules` is a Python parser + fixed-point evaluation engine for W3C SHACL 1.2
-Rules. `tests/run_shacl_rules_tests.py` runs the bundled W3C test suite and emits an
+`shacl-rules` is a Python parser + fixed-point evaluation engine for W3C SPARQL 1.2 RL. `tests/run_shacl_rules_tests.py` runs the bundled W3C test suite and emits an
 EARL report plus a self-contained HTML conformance report. This project adds an
 **interactive SRL playground** to that HTML report — powered by the `srl-engine`
 JavaScript library (same author, same spec) running entirely client-side — and serves
 the report + playground together via GitHub Pages. Success: a visitor can read the
 latest conformance results and, on the same page, author and evaluate SRL rules with
-zero setup, seeing exactly which rule inferred which triple.
+zero setup. The bundled engine shows the producing rule for each inference and separate query bindings. Official totals exclude targeting and legacy checks.
 
 ## Brand Personality
 
@@ -49,7 +48,7 @@ register as the existing report and CLI output.
 
 ## Design Principles
 
-- **Practice what you preach.** A SHACL-Rules conformance tool must itself be exact,
+- **Practice what you preach.** A SPARQL-RL conformance tool must itself be exact,
   legible, and correct. Diagnostics, provenance, and pass/fail states are the product.
 - **One system, extended.** The playground inherits the report's existing design tokens
   (OKLCH restrained palette, light/dark, semantic state colors) rather than inventing a
