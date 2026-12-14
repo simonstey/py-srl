@@ -1,0 +1,23 @@
+@prefix srlx: <https://simonstey.github.io/py-srl/ns/extensions#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+srlx:ground a rdf:Property ; rdfs:label "Match the original graph"@en .
+srlx:group a rdf:Property ; rdfs:label "Group element"@en .
+srlx:keys a rdf:Property ; rdfs:label "Ordered group variables"@en .
+srlx:pattern a rdf:Property ; rdfs:label "Ordered group body"@en .
+srlx:aggregations a rdf:Property ; rdfs:label "Ordered aggregate assignments"@en .
+srlx:variable a rdf:Property ; rdfs:label "Aggregate result variable"@en .
+srlx:function a rdf:Property ; rdfs:label "Aggregate operation"@en .
+srlx:argument a rdf:Property ; rdfs:label "Aggregate variable or star"@en .
+srlx:distinct a rdf:Property ; rdfs:label "Count distinct values"@en .
+srlx:imports a rdf:Property ; rdfs:label "Ordered document references"@en .
+srlx:blocks a rdf:Property ; rdfs:label "Ordered DATA lists"@en .
+srlx:sequence a rdf:Property ; rdfs:label "Path sequence"@en .
+srlx:inverse a rdf:Property ; rdfs:label "Inverse path"@en .
+srlx:base a rdf:Property ; rdfs:label "Base IRI"@en .
+srlx:star rdfs:label "All solutions"@en .
+srlx:COUNT rdfs:label "COUNT" .
+srlx:MIN rdfs:label "MIN" .
+srlx:MAX rdfs:label "MAX" .
+srlx:SUM rdfs:label "SUM" .

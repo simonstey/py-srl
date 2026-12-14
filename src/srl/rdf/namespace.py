@@ -21,7 +21,7 @@ class NamespaceManager:
     - IRI abbreviation to prefixed names
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize with common prefixes."""
         self._prefixes: Dict[str, str] = {}
         self._namespaces: Dict[str, RDFLibNamespace] = {}
