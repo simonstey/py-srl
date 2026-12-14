@@ -1,0 +1,11 @@
+// Pre-August 2026 abbreviations, for one compatibility cycle.
+%extend rule: rule2 | declaration
+rule2: "IF"i body_pattern "THEN"i head_template
+
+// [27] Declaration ::= 'TRANSITIVE' '(' iri ')'
+//                    | '(' iri ')' 'SYMMETRIC'
+//                    | 'INVERSE' '(' iri ',' iri ')'
+declaration: transitive_decl | symmetric_decl | inverse_decl
+transitive_decl: "TRANSITIVE"i "(" iri ")"
+symmetric_decl: "(" iri ")" "SYMMETRIC"i
+inverse_decl: "INVERSE"i "(" iri "," iri ")"

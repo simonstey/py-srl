@@ -1,12 +1,10 @@
-"""
-SHACL 1.2 Rules - Abstract Syntax Tree (AST) module.
-
-This module defines the AST node classes for the Shape Rule Language (SRL)
-as specified in Section 3 of the SHACL 1.2 Rules specification.
-"""
+"""Public SPARQL 1.2 RL abstract syntax nodes and validation."""
 
 from .nodes import (  # Core AST components; Property Paths; Declarations; Supporting types; Operators and built-ins; Validation
     IRI,
+    AggregateName,
+    AggregationAssignment,
+    AggregationFunction,
     Assignment,
     BinaryOp,
     BinaryOperator,
@@ -17,6 +15,7 @@ from .nodes import (  # Core AST components; Property Paths; Declarations; Suppo
     Declaration,
     Expression,
     FunctionCall,
+    GroupElement,
     InverseDeclaration,
     InversePath,
     Literal,
@@ -51,6 +50,10 @@ __all__ = [
     "TripleTemplate",
     "ConditionExpression",
     "NegationElement",
+    "GroupElement",
+    "AggregateName",
+    "AggregationAssignment",
+    "AggregationFunction",
     "Assignment",
     "RuleBodyElement",
     "RuleHead",

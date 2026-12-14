@@ -1,10 +1,10 @@
 """
-SHACL 1.2 Rules - Parser module.
+SPARQL 1.2 RL - Parser module.
 
-This module provides parsing functionality for the Shape Rule Language (SRL).
+This module provides parsing functionality for SPARQL 1.2 RL.
 """
 
-from .parser import SRLParser, ParseError, ExtensionError
+from .parser import ExtensionError, ParseError, SRLParser
 from .transformer import SRLTransformer
 
 __all__ = ["SRLParser", "ParseError", "ExtensionError", "SRLTransformer"]

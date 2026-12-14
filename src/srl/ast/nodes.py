@@ -1,10 +1,6 @@
-"""
-AST Node definitions for SHACL 1.2 Rules (Shape Rule Language).
+"""Abstract syntax and well-formedness for the 11 December 2026 SPARQL 1.2 RL draft."""
 
-Based on the "Shape Rules Abstract Syntax" and grammar of the W3C SHACL 1.2
-Rules specification (gh-pages, 2026-07-07 restructuring).
-"""
-
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, Union
@@ -31,10 +27,13 @@ class Literal:
     value: str
     language: Optional[str] = None
     datatype: Optional[IRI] = None
+    direction: str | None = None
 
     def __str__(self) -> str:
         if self.language:
-            return f'"{self.value}"@{self.language}'
+            return f'"{self.value}"@{self.language}' + (
+                f"--{self.direction}" if self.direction else ""
+            )
         elif self.datatype:
             return f'"{self.value}"^^{self.datatype}'
         return f'"{self.value}"'
@@ -72,8 +71,8 @@ class TripleTerm:
 
     From the abstract syntax: an element of a triple template or triple pattern
     "might be a triple term". Triple terms may nest in the object position.
-    Grammar productions [83]-[85] (TripleTerm / TripleTermSubject / Object) and
-    [47]-[49] (the variable-free TripleTermData used inside DATA blocks).
+    Grammar productions [85]-[87] (TripleTerm / TripleTermSubject / Object) and
+    [49]-[51] (the variable-free TripleTermData used inside DATA blocks).
 
     The second (predicate) element must be an IRI or a Variable.
     """
@@ -97,7 +96,7 @@ RDFTerm = Union[IRI, Literal, BlankNode, Variable, TripleTerm]
 
 @dataclass(frozen=True)
 class InversePath:
-    """Inverse property path (``^property``). Grammar [90]."""
+    """Inverse property path (``^property``). Grammar [92]."""
 
     path: Union[IRI, "PropertyPath"]
 
@@ -107,7 +106,7 @@ class InversePath:
 
 @dataclass(frozen=True)
 class PathSequence:
-    """Sequence property path (``path1/path2``). Grammar [89]."""
+    """Sequence property path (``path1/path2``). Grammar [91]."""
 
     elements: List[Union[IRI, "PropertyPath"]]
 
@@ -155,7 +154,7 @@ class UnaryOperator(Enum):
 
 @dataclass(frozen=True)
 class BinaryOp:
-    """Binary operation expression. Grammar [107]-[113]."""
+    """Binary operation expression. Grammar [108]-[115]."""
 
     operator: BinaryOperator
     left: "Expression"
@@ -164,7 +163,7 @@ class BinaryOp:
 
 @dataclass(frozen=True)
 class UnaryOp:
-    """Unary operation expression. Grammar [114]."""
+    """Unary operation expression. Grammar [116]."""
 
     operator: UnaryOperator
     operand: "Expression"
@@ -172,7 +171,7 @@ class UnaryOp:
 
 @dataclass(frozen=True)
 class FunctionCall:
-    """Function call expression. Grammar [20] FunctionCall / [116] iriOrFunction."""
+    """Function call expression. Grammar [118] FunctionCall / [121] iriOrFunction."""
 
     function: IRI
     arguments: List["Expression"]
@@ -180,7 +179,7 @@ class FunctionCall:
 
 @dataclass(frozen=True)
 class BuiltInCall:
-    """Built-in function call. Grammar [121] BuiltInCall."""
+    """Built-in function call. Grammar [126] BuiltInCall."""
 
     function_name: str
     arguments: List["Expression"]
@@ -208,7 +207,7 @@ class TriplePattern:
     term (which might be a triple term). The predicate (position 2) is an IRI,
     a Variable, or a property path (paths appear only in rule bodies).
 
-    Appears in rule bodies. Grammar family [64]-[91].
+    Appears in rule bodies. Grammar family [66]-[93].
     """
 
     subject: RDFTerm
@@ -226,7 +225,7 @@ class TripleTemplate:
     term (which might be a triple term). The predicate (position 2) is an IRI
     or a Variable. Templates have NO property paths.
 
-    Appears in rule heads and (variable-free) in data blocks. Grammar [50]-[63].
+    Appears in rule heads and (variable-free) in data blocks. Grammar [52]-[65].
     """
 
     subject: RDFTerm
@@ -247,7 +246,7 @@ class ConditionExpression:
     """
     A filter element: an expression used to restrict variable values.
 
-    Grammar [18] Filter ::= 'FILTER' Constraint.
+    Grammar [16] Filter ::= 'FILTER' Constraint.
     """
 
     expression: Expression
@@ -262,14 +261,15 @@ class NegationElement:
     A negation element (``NOT { ... }``). Its *negation element body* is a
     sequence of triple pattern elements and filter elements (BodyBasic).
 
-    Grammar [23] Negation ::= 'NOT' '{' BodyBasic '}'.
+    Grammar [18] Negation ::= 'NOT' 'GROUND'? '{' NegationPattern '}'.
     """
 
     body_patterns: List[Union[TriplePattern, ConditionExpression]]
+    evalground: bool = False
 
     def __str__(self) -> str:
         patterns_str = " ".join(str(p) for p in self.body_patterns)
-        return f"NOT {{ {patterns_str} }}"
+        return f"NOT {'GROUND ' if self.evalground else ''}{{ {patterns_str} }}"
 
 
 @dataclass(frozen=True)
@@ -278,7 +278,7 @@ class Assignment:
     An assignment element: a pair of an *assignment variable* and an
     *assignment expression*.
 
-    Grammar [26] Assignment ::= 'SET' '(' Var ':=' Expression ')'.
+    Grammar [21] Assignment ::= 'SET' '(' Var ':=' Expression ')'.
     """
 
     variable: Variable  # assignment variable
@@ -288,8 +288,50 @@ class Assignment:
         return f"SET ({self.variable} := {self.expression})"
 
 
-# Union type for rule body elements (the four spec rule-element kinds).
+# Union type for rule body elements including group aggregates.
+class AggregateName(Enum):
+    COUNT = "COUNT"
+    MIN = "MIN"
+    MAX = "MAX"
+    SUM = "SUM"
+
+
+@dataclass(frozen=True)
+class AggregationFunction:
+    name: AggregateName
+    argument: Variable | None = None
+    distinct: bool = False
+
+    def __post_init__(self) -> None:
+        if self.name != AggregateName.COUNT and (self.argument is None or self.distinct):
+            raise ValueError("Only COUNT accepts DISTINCT or *")
+
+    def __str__(self) -> str:
+        return f"{self.name.value}({'DISTINCT ' if self.distinct else ''}{self.argument or '*'})"
+
+
+@dataclass(frozen=True)
+class AggregationAssignment:
+    variable: Variable
+    function: AggregationFunction
+
+    def __str__(self) -> str:
+        return f"{self.variable} := {self.function}"
+
+
+@dataclass(frozen=True)
+class GroupElement:
+    keys: tuple[Variable, ...]
+    pattern: tuple[TriplePattern | ConditionExpression | Assignment, ...]
+    aggregations: tuple[AggregationAssignment, ...]
+
+    def __str__(self) -> str:
+        by = " BY " + " ".join(map(str, self.keys)) if self.keys else ""
+        return f"GROUP{by} {{ {' '.join(map(str,self.pattern))} }} [{', '.join(map(str,self.aggregations))}]"
+
+
 RuleBodyElement = Union[
+    GroupElement,
     TriplePattern,
     ConditionExpression,
     NegationElement,
@@ -339,17 +381,22 @@ def _term_contains_blank_node(term: object) -> bool:
 class Rule:
     """
     A rule is a pair of a rule head and a rule body, optionally identified by
-    a URI. Written either ``RULE iri? { head } WHERE { body }`` (Rule1) or
-    ``IF { body } THEN { head }`` (Rule2).
+    a URI. Use ``RULE iri? { head } WHERE GROUND? { body }``. Legacy forms
+    are normalized during parsing.
     """
 
     head: RuleHead
     body: RuleBody
-    iri: Optional[IRI] = None  # optional rule identifier (Rule1 only)
+    iri: Optional[IRI] = None  # optional rule identifier
 
     # Stratification metadata (computed during analysis)
     layer: Optional[int] = None
     depends_on: List["Rule"] = field(default_factory=list)
+    evalground: bool = False
+    base: IRI | None = field(default=None, compare=False)
+    version: str | None = field(default=None, compare=False)
+    source: str | None = field(default=None, compare=False)
+    line: int | None = field(default=None, compare=False)
 
     def has_assignment(self) -> bool:
         """True if the body contains an assignment element."""
@@ -368,14 +415,23 @@ class Rule:
 
     def is_run_once(self) -> bool:
         """
-        A run-once rule uses an assignment element OR produces a blank node in
-        the rule head; such rules are evaluated exactly once per stratum.
+        Assignments, groups, fresh head nodes and variable-containing head
+        triple terms require a single application per stratum.
         """
-        return self.has_assignment() or self.head_has_blank_node()
+        return (
+            self.has_assignment()
+            or self.head_has_blank_node()
+            or any(isinstance(e, GroupElement) for e in self.body.elements)
+            or any(
+                isinstance(term, TripleTerm) and _variables_in_term(term)
+                for t in self.head.templates
+                for term in (t.subject, t.object)
+            )
+        )
 
     def __str__(self) -> str:
         prefix = f"RULE {self.iri} " if self.iri else "RULE "
-        return f"{prefix}{{ {self.head} }} WHERE {{ {self.body} }}"
+        return f"{prefix}{{ {self.head} }} WHERE {'GROUND ' if self.evalground else ''}{{ {self.body} }}"
 
     def __hash__(self) -> int:
         return id(self)
@@ -405,10 +461,12 @@ class DataBlock:
     A data block is a set of ground triples (no variables, no paths) added to
     the inference graph as additional facts.
 
-    Grammar [14] Data ::= 'DATA' '{' DataTriplesBlock? '}'.
+    Grammar [12] Data ::= 'DATA' '{' DataTriplesBlock? '}'.
     """
 
     triples: List[TripleTemplate]
+    source: str | None = field(default=None, compare=False)
+    version: str | None = field(default=None, compare=False)
 
     def __str__(self) -> str:
         triples_str = " ".join(str(t) for t in self.triples)
@@ -416,7 +474,7 @@ class DataBlock:
 
 
 # ============================================================================
-# Declarations (TRANSITIVE, SYMMETRIC, INVERSE)  -- grammar [27]
+# Declarations (TRANSITIVE, SYMMETRIC, INVERSE)  -- legacy syntax
 # ============================================================================
 
 
@@ -486,6 +544,9 @@ class RuleSet:
 
     # Stratification metadata (computed during analysis)
     layers: Optional[List[List[Rule]]] = None
+    source: str | None = None
+    extensions: bool = False
+    legacy: bool = False
 
     @property
     def imports(self) -> List[IRI]:
@@ -566,82 +627,93 @@ def _extract_variables_from_expression(expr: Expression) -> set:
     return set()
 
 
-def _check_well_formed_sequence(elements: List[RuleBodyElement], v0: set) -> set:
-    """
-    Verify a sequence of rule elements is a *well-formed sequence* given the
-    initial variable set ``v0``, and return ``V_all`` (v0 plus every variable
-    defined by the sequence).
+def _blank_nodes(term: object) -> set[BlankNode]:
+    if isinstance(term, BlankNode):
+        return {term}
+    if isinstance(term, TripleTerm):
+        return _blank_nodes(term.subject) | _blank_nodes(term.object)
+    return set()
 
-    Implements the conditions from spec section #wellformed:
-      * filter element:     every variable it mentions is in V_{i-1}
-      * assignment element: expression variables are in V_{i-1}, and the
-                            assignment variable is NOT in V_{i-1}
-      * negation element:   its body is a well-formed sequence given V_{i-1}
 
-    where V_{i-1} = v0 ∪ (variables defined by elements strictly before i).
-    """
-    v_prev = set(v0)  # V_{i-1}
-
+def _check_well_formed_sequence(
+    elements: Iterable[RuleBodyElement],
+    scope: set[Variable],
+    used: set[Variable],
+    seen: set[BlankNode],
+) -> set[Variable]:
+    """§4.2. Inner bindings are reserved after leaving their pattern."""
+    scope = scope.copy()
+    block: set[BlankNode] = set()
     for element in elements:
         if isinstance(element, TriplePattern):
-            # vars_i = variables occurring in the triple pattern element.
-            v_prev = v_prev | _variables_in_pattern(element)
-
-        elif isinstance(element, ConditionExpression):
-            expr_vars = _extract_variables_from_expression(element.expression)
-            undefined = expr_vars - v_prev
-            if undefined:
-                names = ", ".join(sorted(str(v) for v in undefined))
-                raise WellFormednessError(f"Filter references variable(s) not yet defined: {names}")
-            # A filter defines no variables (vars_i = empty).
-
-        elif isinstance(element, Assignment):
-            expr_vars = _extract_variables_from_expression(element.expression)
-            undefined = expr_vars - v_prev
-            if undefined:
-                names = ", ".join(sorted(str(v) for v in undefined))
+            nodes = _blank_nodes(element.subject) | _blank_nodes(element.object)
+            if seen & nodes:
                 raise WellFormednessError(
-                    f"Assignment expression references variable(s) not yet defined: {names}"
+                    f"Blank node {next(iter(seen & nodes))} reused across blocks"
                 )
-            if element.variable in v_prev:
+            block.update(nodes)
+            variables = _variables_in_pattern(element)
+            if variables & used:
+                raise WellFormednessError(f"Variable {next(iter(variables & used))} already in use")
+            scope.update(variables)
+            continue
+        seen.update(block)
+        block.clear()
+        if isinstance(element, (ConditionExpression, Assignment)):
+            undefined = _extract_variables_from_expression(element.expression) - scope
+            if undefined:
                 raise WellFormednessError(
-                    f"Assignment variable {element.variable} is already defined "
-                    f"earlier in the body (assignments must introduce a new variable)"
+                    f"Expression references undefined variable {next(iter(undefined))}"
                 )
-            # vars_i = { assignment variable }.
-            v_prev = v_prev | {element.variable}
-
+            if isinstance(element, Assignment):
+                if element.variable in scope | used:
+                    raise WellFormednessError(
+                        f"Assignment variable {element.variable} is already defined"
+                    )
+                scope.add(element.variable)
         elif isinstance(element, NegationElement):
-            # The negation element body must itself be well-formed given V_{i-1}.
-            _check_well_formed_sequence(list(element.body_patterns), v_prev)
-            # A negation element defines no variables in the outer scope.
+            local = _check_well_formed_sequence(element.body_patterns, scope, used.copy(), seen)
+            used.update(local - scope)
+        elif isinstance(element, GroupElement):
+            keys = set(element.keys)
+            local = _check_well_formed_sequence(
+                element.pattern, scope & keys, used | (scope - keys), seen
+            )
+            if keys - local:
+                raise WellFormednessError(f"Unbound group key {next(iter(keys-local))}")
+            targets: set[Variable] = set()
+            for agg in element.aggregations:
+                arg = agg.function.argument
+                if arg is not None and arg not in local:
+                    raise WellFormednessError(f"Unbound aggregate argument {arg}")
+                if agg.variable in scope | local | used | targets:
+                    raise WellFormednessError(f"Aggregation variable {agg.variable} already in use")
+                targets.add(agg.variable)
+            used.update(local - keys)
+            scope.update(keys | targets)
+    seen.update(block)
+    return scope
 
-    return v_prev
 
-
-def validate_rule_well_formedness(rule: Rule) -> None:
-    """
-    Validate that a rule is a *well-formed rule* per spec section #wellformed:
-
-      * the rule body is a well-formed sequence given V_0 = ∅, and
-      * every variable in a head triple template is an element of V_all.
-
-    Raises:
-        WellFormednessError: if any condition is violated.
-    """
-    v_all = _check_well_formed_sequence(list(rule.body.elements), set())
-
-    head_vars: set = set()
-    for template in rule.head.templates:
-        head_vars |= _variables_in_pattern(template)
-
-    undefined_head = head_vars - v_all
-    if undefined_head:
-        names = ", ".join(sorted(str(v) for v in undefined_head))
-        raise WellFormednessError(f"Head template variable(s) not defined in body: {names}")
+def validate_rule_well_formedness(rule: Rule, focus: Variable | None = None) -> None:
+    try:
+        scope = _check_well_formed_sequence(
+            rule.body.elements, {focus} if focus else set(), set(), set()
+        )
+        for template in rule.head.templates:
+            missing = _variables_in_pattern(template) - scope
+            if missing:
+                raise WellFormednessError(
+                    f"Head template variable(s) not defined in body: {', '.join(sorted(map(str,missing)))}"
+                )
+    except WellFormednessError as exc:
+        if rule.line:
+            raise WellFormednessError(f"{rule.source or '<input>'}:{rule.line}: {exc}") from exc
+        raise
 
 
 def validate_rule_set_well_formedness(rule_set: RuleSet) -> None:
-    """A rule set is well-formed iff all of its rules are well-formed rules."""
     for rule in rule_set.rules:
         validate_rule_well_formedness(rule)
+    for target in rule_set.targeted_rules:
+        validate_rule_well_formedness(target.rule, target.focus_var)
