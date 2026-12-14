@@ -99,16 +99,19 @@ def test_html_report_embeds_playground(tmp_path):
     out = tmp_path / "report.html"
     gen.serialize(out)
     html = out.read_text(encoding="utf-8")
-    # The playground section, its CDN-loaded engine, and the client module.
+    # The playground section, its embedded engine, and the client module.
     assert 'id="playground"' in html
     assert R.HtmlReportGenerator._ENGINE_PKG in html
-    assert "https://esm.sh/" in html
+    assert "data:text/javascript;base64," in html
+    assert R.REVISION in html
+    assert 'id="pg-goal"' in html and 'id="pg-legacy"' in html
+    assert 'id="pg-bindings"' in html
     assert '<script type="module">' in html
     # Every preset scenario is seeded into the page.
     for preset in R.PLAYGROUND_PRESETS:
         assert f'data-preset="{preset["id"]}"' in html
     # The opt-in extension is fenced as non-spec, and the shapes editor exists.
-    assert "not part of the W3C SHACL 1.2 Rules specification" in html
+    assert "not part of the W3C SPARQL 1.2 RL specification" in html
     assert 'id="pg-shapes"' in html
     # The client-side engine is credited with a link to its npm package.
     pkg_name = R.HtmlReportGenerator._ENGINE_PKG.split("@")[0]
