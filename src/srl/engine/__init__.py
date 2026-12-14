@@ -1,21 +1,21 @@
 """
-SHACL 1.2 Rules - Engine module.
+SPARQL 1.2 RL - Engine module.
 
 This module provides rule evaluation functionality including solution mappings,
 expression evaluation, and fixpoint iteration.
 """
 
-from .engine import RuleEngine, evaluate_rules, ExtensionError
-from .expressions import eval_expr, effective_boolean_value, EvaluationError
+from .engine import ExtensionError, RuleEngine, evaluate_rules
+from .expressions import EvaluationError, effective_boolean_value, eval_expr
 from .rules import eval_rule
-from .solutions import SolutionMapping, compatible, merge, graphMatch
+from .solutions import SolutionMapping, compatible, graphMatch, merge
 from .stratification import (
-    stratify,
-    stratify_rules,
-    StratificationLayer,
     StratificationError,
+    StratificationLayer,
     build_dependency_graph,
     possibly_matches,
+    stratify,
+    stratify_rules,
 )
 
 __all__ = [

@@ -1,435 +1,125 @@
-# SHACL 1.2 Rules - User Guide
+# SPARQL 1.2 RL user guide
 
-## Introduction
+This guide covers the [11 December 2026 draft](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl). Install the checkout with `uv sync --extra dev`. Run the examples below from the repository root.
 
-The Shape Rule Language (SRL) is a declarative rule language for deriving new RDF triples from existing ones. This implementation provides a complete Python-based parser and evaluation engine.
-
-## Rule Syntax
-
-SRL supports two equivalent syntax forms. (The Datalog `head :- body` form of
-earlier drafts has been removed and no longer parses.)
-
-### 1. RULE/WHERE Form
+## Write a rule document
 
 ```sparql
-PREFIX ex: <http://example.org/>
-
-RULE {
-    ?x ex:ancestor ?y .
-} WHERE {
-    ?x ex:parent ?y .
+PREFIX : <http://example/>
+DATA { :eve :parent :dan }
+RULE :direct { ?child :ancestor ?parent } WHERE {
+    ?child :parent ?parent
+}
+RULE { ?child :ancestor ?ancestor } WHERE {
+    ?child :parent/:ancestor ?ancestor
 }
 ```
 
-`RULE` optionally accepts an IRI that names the rule:
+A rule has an optional name, a head template and a body. `DATA` contributes ground facts. A body matches its patterns from left to right. The example repeatedly derives ancestors until no new triples appear.
+
+- Use `PREFIX` to define names and `BASE` to resolve relative IRIs. Directives apply from their position in the document. `parse_file` uses the document URI as its initial base. `parse(text, source=uri)` sets the same context for a string.
+- Rule bodies allow sequence and inverse paths, such as `:parent/^:parent`. Use recursive rules for closure. Paths in head templates and DATA are invalid.
+- `SET(?total := ?price * ?quantity)` introduces a fresh variable. `FILTER(?total > 10)` keeps solutions whose expression evaluates to true. Bind inputs before using them. A failed expression removes that solution. `NOW()` is stable for one evaluation.
+- `NOT { ?x :blocked true }` rejects an outer solution if the inner pattern matches. Local bindings stay inside the negation. A name introduced there remains reserved when the pattern ends.
+- Head variables must be in scope. A blank node in a pattern is a hidden variable local to a contiguous block. Reusing a blank-node label across separate blocks is invalid. In a head, a blank node is fresh for each solution and shared across that solution’s templates.
+
+## Distinguish input from derived facts
+
+The base graph G0 is the original input. GE combines the input, imported and local DATA facts, and rule conclusions. GI contains the triples added to G0. In-place evaluation preserves a snapshot of G0 for grounded matching.
 
 ```sparql
-RULE ex:AncestorRule {
-    ?x ex:ancestor ?y .
-} WHERE {
-    ?x ex:parent ?y .
+PREFIX : <urn:shop:>
+DATA { :bob :price 7 }
+RULE { ?who :original true } WHERE GROUND { ?who :price ?p }
+RULE { ?who :added true } WHERE {
+    ?who :price ?p
+    NOT GROUND { ?who :price ?p }
 }
 ```
 
-### 2. IF/THEN Form
+If the input contains only Amy’s price, the first rule marks Amy. The second marks Bob. `WHERE GROUND` selects G0 for the body, and `NOT GROUND` checks absence in G0 even when the surrounding body uses GE.
+
+## Group solutions
 
 ```sparql
-IF {
-    ?x ex:parent ?y .
-} THEN {
-    ?x ex:ancestor ?y .
+PREFIX : <urn:shop:>
+RULE { ?who :total ?sum . ?who :items ?count } WHERE {
+    GROUP BY ?who { ?who :price ?price }
+    [ ?sum := SUM(?price), ?count := COUNT(DISTINCT ?price) ]
 }
 ```
 
-## Basic Usage
+The group sees outer bindings for shared keys. Only keys and aggregation targets become visible outside it. The inner pattern can use triple patterns, filters and assignments. Groups can follow each other. A group without `BY` aggregates all matches, including the empty multiset. On empty input `COUNT` and `SUM` return zero. An empty `MIN` or `MAX`, or a nonnumeric sum, drops the affected group. `COUNT(*)` counts mappings. `COUNT(DISTINCT *)` deduplicates complete mappings.
 
-### 1. Import Required Modules
+## Prepare and evaluate
 
 ```python
-from rdflib import Graph, Namespace, Literal
-from srl.parser import SRLParser
-from srl.engine import RuleEngine
+from srl import RuleEngine, SRLParser, load_graph
+
+document = SRLParser().parse_file("examples/worked.srl")
+engine = RuleEngine(document, max_iterations=1000)
+data = load_graph("examples/worked.ttl")
+assert len(engine.get_layers()) == 2
+inferred = engine.infer(data)
+combined, origins = engine.evaluate_with_provenance(data, inplace=False)
+assert len(inferred) == len(origins) == 13
+rows = engine.query(data, "{ ?notification :concerns ?component }")
+assert len(rows) == 3
 ```
 
-### 2. Create RDF Data
+Parsing constructs the AST. The engine resolves imports and checks variable scope. `stratify()` checks dependencies before execution. Dependencies through negation, groups and run-once rules can require a strictly higher stratum. A recursive cycle with a closed dependency raises `StratificationError`. Assignments, head blank nodes and variable-containing head triple terms require special treatment to prevent unsafe recursion. Within each stratum, run-once rules precede the general fixed point. Exceeding the iteration cap raises `EvaluationError`.
+
+| Operation | Result |
+|---|---|
+| `engine.infer(data)` | GI, input unchanged |
+| `engine.evaluate(data, inplace=False)` | Separate GE |
+| `engine.evaluate(data)` | GE in the supplied graph |
+| `engine.evaluate(data, inplace=False, results_only=True)` | GI |
+| `engine.evaluate_with_provenance(data, inplace=False)` | GE and first derivations as `(triple, rule_index, stratum)` with zero-based indices and `-1, -1` for DATA |
+| `engine.query(data, goal)` | List of solution mappings over GE |
+
+Each call evaluates independently, so generated blank-node identifiers may differ. Use `graphs_isomorphic` to compare graphs. The query API accepts a `RuleBody` or a braced body string. The latter is a project convention for the draft’s goal operation. Goals inherit the final base and prefixes. They keep duplicate visible solutions and omit generated variables. A successful empty goal produces one empty mapping. Read a term with `row["component"]` or inspect `row.bindings`.
+
+## Read and write RDF 1.2
 
 ```python
-# Define namespace
-EX = Namespace("http://example.org/")
+from srl import load_graph, serialize_graph, graphs_isomorphic
 
-# Create graph
-graph = Graph()
-graph.bind("ex", EX)
-
-# Add triples
-graph.add((EX.Alice, EX.parent, EX.Bob))
-graph.add((EX.Bob, EX.parent, EX.Charlie))
+graph = load_graph(data='PREFIX : <urn:x:> :a :fact <<( :s :p "hello"@en--ltr )>> .')
+text = serialize_graph(graph)
+assert graphs_isomorphic(graph, load_graph(data=text))
 ```
 
-### 3. Define Rules
+RDFLib graphs carry ordinary RDF terms plus `RDFTripleTerm` and `DirectionalLiteral`. Use the package I/O helpers for triple terms and base direction. Turtle and N-Triples use the bundled PyOxigraph dependency for RDF 1.2 input. The API accepts a single graph. Unsupported output formats raise an error if writing them would lose RDF 1.2 information.
+
+## Control imports
+
+`IMPORTS <common.srl>` resolves relative to its declaring document. The loader follows cycles and diamonds once per resolved URI. Missing, malformed or prohibited documents fail preparation. Local paths and local file URIs are allowed by default. Set `ImportPolicy(enabled=False)` to deny all imports.
 
 ```python
-rule_text = """
-PREFIX ex: <http://example.org/>
+from srl import ImportPolicy, RuleEngine, SRLParser
 
-RULE {
-    ?x ex:ancestor ?y .
-} WHERE {
-    ?x ex:parent ?y .
-}
-"""
+document = SRLParser().parse("IMPORTS <memory:library>")
+library = {"memory:library": "DATA { <urn:a> <urn:p> 1 }"}
+engine = RuleEngine(document, import_loader=library.__getitem__)
+network = ImportPolicy(allow_network=True, timeout=5, max_bytes=524288)
 ```
 
-### 4. Parse and Evaluate
+Pass `import_policy=network` to permit HTTP and HTTPS with the indicated limits. The built-in network defaults are ten seconds and four MiB per response. A supplied loader is responsible for its own retrieval restrictions and returns rule text. The offline playground displays an error on imports. JavaScript embedders can provide a resolver to `buildAST`.
 
-```python
-# Parse rules
-parser = SRLParser()
-rule_set = parser.parse(rule_text)
+## Command line
 
-# Create engine
-engine = RuleEngine(rule_set)
+Global switches appear before the command.
 
-# Evaluate
-result_graph = engine.evaluate(graph, inplace=False)
+```sh
+uv run srl parse examples/worked.srl
+uv run srl analyze examples/worked.srl --show-layers
+uv run srl -v eval examples/worked.srl examples/worked.ttl -o combined.ttl
+uv run srl infer examples/worked.srl examples/worked.ttl -o inferred.ttl
+uv run srl query examples/worked.srl examples/worked.ttl --goal "{ ?n :concerns ?x }" --json
+uv run srl --no-imports parse examples/worked.srl
+uv run srl --legacy parse examples/legacy/previous.srl
+uv run srl shacl examples/shape_targeting.srl examples/shape_targeting_data.ttl --shapes examples/shape_targeting_shapes.ttl
 ```
 
-### 5. Access Results
-
-```python
-# Query results
-for s, p, o in result_graph:
-    print(f"{s} {p} {o}")
-
-# Check specific triple
-if (EX.Alice, EX.ancestor, EX.Bob) in result_graph:
-    print("Triple found!")
-```
-
-## Advanced Features
-
-### FILTER Conditions
-
-Filter solution mappings based on conditions:
-
-```sparql
-PREFIX ex: <http://example.org/>
-
-RULE {
-    ?person ex:isAdult true .
-} WHERE {
-    ?person ex:age ?age .
-    FILTER (?age >= 18)
-}
-```
-
-**Supported Operators:**
-
-- Comparison: `=`, `!=`, `<`, `>`, `<=`, `>=`
-- Logical: `&&` (AND), `||` (OR), `!` (NOT)
-- Arithmetic: `+`, `-`, `*`, `/`
-
-### SET Assignments
-
-Assign new variables with computed values. (The old `BIND(expr AS ?var)` syntax
-has been replaced by `SET(?var := expr)`.)
-
-```sparql
-PREFIX ex: <http://example.org/>
-
-RULE {
-    ?person ex:fullName ?fullName .
-} WHERE {
-    ?person ex:firstName ?first .
-    ?person ex:lastName ?last .
-    SET(?fullName := CONCAT(?first, " ", ?last))
-}
-```
-
-The assignment variable must be **new** (not already bound), and every variable
-used in the expression must already be bound by an earlier body element.
-
-Built-in functions are exactly the SHACL 1.2 Rules spec list (production [121]).
-Notably, `BOUND`, `RAND`, `MD5`, `SHA1`, `SHA256`, `SHA384`, `SHA512`,
-`COALESCE`, and `EXISTS`/`NOT EXISTS` are **not** included and do not parse.
-
-### Negation (NOT)
-
-Negation-as-failure for closed-world reasoning:
-
-```sparql
-PREFIX ex: <http://example.org/>
-
-RULE {
-    ?person ex:hasNoChildren true .
-} WHERE {
-    ?person a ex:Person .
-    NOT {
-        ?person ex:hasChild ?child .
-    }
-}
-```
-
-**Safety Requirement:** Variables in NOT clause must appear in positive patterns before the NOT.
-
-### Recursive Rules
-
-Define transitive closure with recursive rules:
-
-```sparql
-PREFIX ex: <http://example.org/>
-
-# Base case
-RULE {
-    ?x ex:ancestor ?y .
-} WHERE {
-    ?x ex:parent ?y .
-}
-
-# Recursive case
-RULE {
-    ?x ex:ancestor ?z .
-} WHERE {
-    ?x ex:ancestor ?y .
-    ?y ex:ancestor ?z .
-}
-```
-
-The engine automatically handles:
-- **Stratification**: Rules are organized into evaluation layers
-- **Fixpoint Iteration**: Rules repeat until no new triples are derived
-- **Termination**: Guaranteed for safe rules
-
-## Rule Semantics
-
-### Solution Mappings
-
-Rules work by finding **solution mappings** - assignments of RDF terms to variables that make the body pattern true.
-
-Example:
-```
-Body: ?x ex:parent ?y
-Data: ex:Alice ex:parent ex:Bob
-
-Solution: { ?x → ex:Alice, ?y → ex:Bob }
-```
-
-### Pattern Matching
-
-Triple patterns match against the graph:
-
-```sparql
-?person ex:age ?age .
-```
-
-Matches all triples with predicate `ex:age`, binding subject to `?person` and object to `?age`.
-
-### Expression Evaluation
-
-Expressions are evaluated with variable bindings:
-
-```sparql
-?person ex:age ?age .
-FILTER (?age >= 18)
-```
-
-For each solution mapping, `?age >= 18` is evaluated. If true, the mapping is kept; otherwise discarded.
-
-### Head Instantiation
-
-The rule head is instantiated with each solution mapping:
-
-```
-Head: ?person ex:isAdult true
-Mapping: { ?person → ex:Alice }
-Result: ex:Alice ex:isAdult true
-```
-
-## Best Practices
-
-### 1. Use Meaningful Variable Names
-
-```sparql
-# Good
-?person ex:hasParent ?parent .
-
-# Avoid
-?x ex:hasParent ?y .
-```
-
-### 2. Order Patterns for Efficiency
-
-Place more selective patterns first:
-
-```sparql
-# Better
-?person ex:country ex:USA .      # More selective
-?person ex:age ?age .
-
-# Worse
-?person ex:age ?age .
-?person ex:country ex:USA .
-```
-
-### 3. Use FILTER After Pattern Matching
-
-```sparql
-# Efficient
-?person ex:age ?age .
-FILTER (?age >= 18)
-
-# Less efficient (conceptually)
-FILTER (?age >= 18)
-?person ex:age ?age .
-```
-
-### 4. Avoid Unsafe Negation
-
-Variables in NOT must be bound first:
-
-```sparql
-# Safe
-?person a ex:Person .
-NOT { ?person ex:hasChild ?child . }
-
-# Unsafe (error)
-NOT { ?person ex:hasChild ?child . }
-?person a ex:Person .
-```
-
-### 5. Test with Small Data First
-
-Develop rules on small test graphs before running on large datasets.
-
-## Common Patterns
-
-### Property Transitivity
-
-```sparql
-# Base case
-RULE { ?x ex:connected ?y } WHERE { ?x ex:directLink ?y }
-
-# Transitive case
-RULE { ?x ex:connected ?z } WHERE {
-    ?x ex:connected ?y .
-    ?y ex:connected ?z .
-}
-```
-
-Transitivity can also be declared directly: `TRANSITIVE(ex:connected)`.
-
-### Property Symmetry
-
-```sparql
-RULE { ?y ex:knows ?x } WHERE { ?x ex:knows ?y }
-```
-
-Symmetry can also be declared directly (postfix): `(ex:knows) SYMMETRIC`.
-
-### Property Inversion
-
-```sparql
-RULE { ?child ex:hasParent ?parent } WHERE { ?parent ex:hasChild ?child }
-```
-
-Inversion can also be declared directly: `INVERSE(ex:hasChild, ex:hasParent)`.
-
-### Class Subsumption
-
-```sparql
-RULE { ?x a ex:Animal } WHERE { ?x a ex:Dog }
-RULE { ?x a ex:LivingThing } WHERE { ?x a ex:Animal }
-```
-
-### Conditional Classification
-
-```sparql
-RULE { ?person a ex:Senior } WHERE {
-    ?person a ex:Person .
-    ?person ex:age ?age .
-    FILTER (?age >= 65)
-}
-```
-
-## Troubleshooting
-
-### Parse Errors
-
-**Error:** `Unexpected token at line X`
-
-- Check syntax carefully (commas, dots, brackets)
-- Ensure PREFIX declarations are before rules
-- Verify variable names start with `?`
-
-### No Triples Inferred
-
-- Verify input data matches rule patterns
-- Check variable bindings are consistent
-- Test rule body pattern separately
-- Add debug output to inspect solution mappings
-
-### Stratification Errors
-
-**Error:** `Stratification condition violated: a recursive dependency involves a closed dependency`
-
-The stratification condition forbids any recursive (cyclic) dependency that
-involves a **closed** dependency. A dependency is closed when it arises through
-a `NOT { ... }` negation element, an assignment (`SET`), or a blank node in the
-rule head. In practice this means a rule must not negate (nor assign from) a
-predicate that it, transitively, also produces.
-
-- Ensure variables in NOT appear in positive patterns first
-- Avoid negating a rule's own head predicate (use a distinct predicate)
-- Break complex rules into multiple simpler rules
-- Check for circular dependencies through negation or assignment
-
-### Performance Issues
-
-- Reduce rule complexity
-- Add more specific patterns to limit solution mappings
-- Use FILTER early to eliminate mappings
-- Consider indexing for very large graphs
-
-## Examples
-
-See the `examples/` directory (and its `README.md`) for complete working
-examples. Each numbered script is standalone and isolates one feature:
-
-- `01_simple_inference.py` - the parse → evaluate → read cycle
-- `02_rule_forms.py` - `RULE`/`WHERE`, `IF`/`THEN`, and named rules
-- `03_recursion_transitive.py` - recursive rules and fixpoint iteration
-- `04_filter_conditions.py` - `FILTER` with comparison, `&&`, and `IN`
-- `05_set_and_functions.py` - `SET` assignments and built-in functions
-- `06_negation.py` - closed-world negation with `NOT { … }`
-- `07_property_paths.py` - sequence `a/b` and inverse `^a` paths
-- `08_declarations.py` - `TRANSITIVE`/`SYMMETRIC`/`INVERSE` declarations
-- `09_data_blocks.py` - self-contained rule sets with `DATA { … }`
-- `10_rdf12_syntax.py` - RDF 1.2 collections, blank-node lists, reification
-- `11_api_provenance.py` - provenance, stratification layers, `results_only`
-- `12_shape_targeting.py` - rule-to-shape targeting (**opt-in extension**)
-
-Run any script with `uv run python examples/<name>.py`. An interactive tour of
-the API is in `examples/playground.ipynb`.
-
-Example 12 uses the opt-in rule-to-shape targeting extension
-(`RULE ex:r FOR ?v IN ex:Shape { … } WHERE { … }`), which is **not** part of
-the SRL spec. It requires `SRLParser(extensions=True)` and
-`RuleEngine(..., extensions=True, shapes_graph=…)`, or the `srl shacl` CLI
-subcommand.
-
-### Command-Line Interface
-
-The `srl` CLI wraps the same engine. Against the bundled example files:
-
-```bash
-srl parse   examples/ancestor_rules.srl                          # parse + summary
-srl analyze examples/ancestor_rules.srl --show-layers            # stratification layers
-srl eval    examples/ancestor_rules.srl examples/family_data.ttl -o out.ttl
-srl -v eval examples/ancestor_rules.srl examples/family_data.ttl # + provenance table
-
-# Opt-in rule-to-shape targeting extension:
-srl shacl   examples/shape_targeting.srl examples/shape_targeting_data.ttl \
-            --shapes examples/shape_targeting_shapes.ttl -o out.ttl
-```
-
-See `examples/README.md` for the full CLI walkthrough.
+`eval --results-only` returns the inference graph. Choose `--output-format nt` for N-Triples or `--output-format json` for query results. Use `-o` with `query` to write JSON. `--allow-network-imports`, `--import-timeout` and `--import-max-bytes` configure retrieval. See the [migration guide](docs/migration.md) for legacy syntax, targeting, and RDF-encoded rules.

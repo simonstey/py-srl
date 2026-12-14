@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "shacl-rules"
 dynamic = ["version"]
-description = "Python SHACL 1.2 Rules (SRL) Parser and Evaluation Engine"
+description = "SPARQL 1.2 RL parser, inference and query engine for RDFLib"
 readme = "README.md"
 license-files = ["LICEN[CS]E*"]
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 authors = [{ name = "Simon Steyskal", email = "simon.steyskal@siemens.com" }]
-keywords = ["SHACL", "RDF", "rules", "semantic-web", "reasoning", "knowledge-graph"]
+keywords = ["SPARQL-RL", "SHACL", "RDF", "rules", "semantic-web", "reasoning", "knowledge-graph"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -18,10 +18,11 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
     "rdflib>=7.0.0",
+    "pyoxigraph==0.5.14",
     "click>=8.0.0",
     "rich>=14.0.0",
     "rich-click>=1.9.0",
@@ -60,12 +61,30 @@ fallback-version = "0.0.1"
 [tool.hatch.build.hooks.vcs]
 version-file = "src/srl/_version.py"
 
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/srl",
+    "/tests",
+    "/examples",
+    "/scripts",
+    "/docs/extensions.ttl",
+    "/docs/migration.md",
+    "/docs/shacl-core-support-matrix.md",
+    "/README.md",
+    "/USER_GUIDE.md",
+    "/LICENSE",
+    "/pyproject.toml",
+    "/uv.lock",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/srl"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/srl/py.typed" = "srl/py.typed"
 "src/srl/parser/grammar.lark" = "srl/parser/grammar.lark"
+"src/srl/parser/grammar-ext.lark" = "srl/parser/grammar-ext.lark"
+"src/srl/parser/grammar-legacy.lark" = "srl/parser/grammar-legacy.lark"
 
 # ---------------------------------------------------------------------------
 # Pytest
@@ -100,7 +119,7 @@ exclude_lines = [
 # ---------------------------------------------------------------------------
 [tool.black]
 line-length = 100
-target-version = ["py312"]
+target-version = ["py313"]
 
 # ---------------------------------------------------------------------------
 # isort
@@ -113,7 +132,7 @@ line_length = 100
 # mypy
 # ---------------------------------------------------------------------------
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true

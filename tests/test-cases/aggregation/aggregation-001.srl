@@ -1,7 +1,2 @@
 PREFIX : <http://example.org/>
-
-RULE { ?x :displayName ?name } WHERE {
-    ?x :firstName ?first ;
-       :lastName ?last .
-    SET(?name := CONCAT(?first, " ", ?last))
-}
+RULE { :all :people ?n } WHERE { GROUP { ?p :lastName ?name } [ ?n := COUNT(DISTINCT ?p) ] }

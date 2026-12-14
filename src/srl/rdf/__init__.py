@@ -1,15 +1,15 @@
 """
-RDF infrastructure for SHACL Rules Language.
+RDF infrastructure for SPARQL 1.2 RL.
 
 This module provides wrappers and utilities for working with RDF graphs
 using rdflib as the underlying implementation.
 """
 
-from .namespace import NamespaceManager
-from .nodes import IRINode, LiteralNode, BlankNode, RDFNode
 from . import vocab
-from .reader import parse_rdf_rule_set, parse_rdf_file, RDFSyntaxError
-from .writer import to_rdf_graph, serialize
+from .namespace import NamespaceManager
+from .nodes import BlankNode, IRINode, LiteralNode, RDFNode
+from .reader import RDFSyntaxError, parse_rdf_file, parse_rdf_rule_set
+from .writer import serialize, to_rdf_graph
 
 __all__ = [
     "NamespaceManager",

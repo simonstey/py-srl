@@ -1,5 +1,5 @@
 """
-SHACL 1.2 Rules - CLI module.
+SPARQL 1.2 RL - CLI module.
 
 Provides command-line interface for parsing, evaluating, and analyzing SRL rules.
 """

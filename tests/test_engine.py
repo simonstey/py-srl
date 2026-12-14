@@ -1,8 +1,10 @@
 """
 Test producing both results only and combined results & data
 """
-from rdflib import Graph
+
 import pytest
+from rdflib import Graph
+
 from srl.engine import RuleEngine
 from srl.parser import SRLParser
 

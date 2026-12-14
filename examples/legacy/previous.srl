@@ -1,0 +1,5 @@
+PREFIX : <http://example/>
+TRANSITIVE(:ancestor)
+(:friend) SYMMETRIC
+INVERSE(:parent,:child)
+IF { ?x :parent ?y } THEN { ?y :child ?x }

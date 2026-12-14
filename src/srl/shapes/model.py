@@ -91,7 +91,7 @@ _IGNORED = {"path"}  # structural, handled explicitly
 
 def _local(pred: Node) -> Optional[str]:
     s = str(pred)
-    return s[len(str(SH)):] if s.startswith(str(SH)) else None
+    return s[len(str(SH)) :] if s.startswith(str(SH)) else None
 
 
 def _load_property(graph: Graph, node: Node) -> PropertyShape:
@@ -104,9 +104,7 @@ def _load_property(graph: Graph, node: Node) -> PropertyShape:
         if name in _IGNORED:
             continue
         if name not in _PROP_CONSTRAINTS:
-            raise UnsupportedShapeFeatureError(
-                f"sh:{name} on a property shape is not supported"
-            )
+            raise UnsupportedShapeFeatureError(f"sh:{name} on a property shape is not supported")
         constraints.append(Constraint(kind=name, value=obj))
     return PropertyShape(path=path, constraints=tuple(constraints))
 
@@ -126,9 +124,7 @@ def load_shape(graph: Graph, shape_iri: Node) -> NodeShape:
         elif name in _NODE_CONSTRAINTS:
             constraints.append(Constraint(kind=name, value=obj))
         else:
-            raise UnsupportedShapeFeatureError(
-                f"sh:{name} on a node shape is not supported"
-            )
+            raise UnsupportedShapeFeatureError(f"sh:{name} on a node shape is not supported")
     return NodeShape(
         iri=shape_iri,
         targets=tuple(targets),

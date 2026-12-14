@@ -1,5 +1,5 @@
 """
-Reader for the SRL/RDF concrete syntax (spec section #rdf-rules-syntax).
+Reader for py-srl's project-specific RDF rule encoding.
 
 Parses an RDF graph encoding a ``srl:RuleSet`` into the AST defined in
 srl.ast.nodes. The RDF encoding uses:
@@ -19,31 +19,33 @@ BinaryOp / BuiltInCall nodes.
 
 from typing import List, Optional
 
-from rdflib import BNode, Graph, Literal as RDFLiteral, URIRef
+from rdflib import BNode, Graph
+from rdflib import Literal as RDFLiteral
+from rdflib import URIRef
 from rdflib.collection import Collection
 
 from ..ast.nodes import (
-    RuleSet,
-    Prologue,
-    Rule,
-    TargetedRule,
-    RuleHead,
-    RuleBody,
-    DataBlock,
-    Variable,
     IRI,
-    Literal,
-    BlankNode,
-    TriplePattern,
-    TripleTemplate,
-    ConditionExpression,
-    NegationElement,
     Assignment,
     BinaryOp,
     BinaryOperator,
+    BlankNode,
     BuiltInCall,
+    ConditionExpression,
+    DataBlock,
+    Literal,
+    NegationElement,
+    Prologue,
+    Rule,
+    RuleBody,
+    RuleHead,
+    RuleSet,
+    TargetedRule,
+    TriplePattern,
+    TripleTemplate,
     UnaryOp,
     UnaryOperator,
+    Variable,
 )
 from . import vocab as V
 
@@ -84,200 +86,239 @@ _SPARQL_UNOP = {
 }
 
 
-def _rdf_list(graph: Graph, node) -> List:
-    """Return the members of an RDF list node (empty list if nil/None)."""
-    if node is None:
-        return []
-    return list(Collection(graph, node))
+from pathlib import Path
+
+from rdflib.namespace import RDF
+from rdflib.term import Node
+
+from ..ast import (
+    AggregateName,
+    AggregationAssignment,
+    AggregationFunction,
+    Expression,
+    FunctionCall,
+    GroupElement,
+    InversePath,
+    PathSequence,
+    PropertyPath,
+    RDFTerm,
+    RuleBodyElement,
+    TripleTerm,
+)
+from ..ast.nodes import _variables_in_pattern
+from .adapter import DirectionalLiteral, load_graph
+from .vocab import SRLX as X
 
 
-def _term_to_ast(graph: Graph, node):
-    """Convert an RDF node in a triple position to an AST term."""
-    # Variable: a node carrying srl:varName.
-    var_name = graph.value(node, V.varName)
-    if var_name is not None:
-        return Variable(name=str(var_name))
+def _optional(g: Graph, s: Node, p: URIRef) -> Node | None:
+    values = list(g.objects(s, p))
+    if len(values) > 1:
+        raise RDFSyntaxError(f"Multiple values of {p} on {s}")
+    return values[0] if values else None
+
+
+def _one(g: Graph, s: Node, p: URIRef) -> Node:
+    value = _optional(g, s, p)
+    if value is None:
+        raise RDFSyntaxError(f"Missing {p} on {s}")
+    return value
+
+
+def _bool(g: Graph, s: Node, p: URIRef) -> bool:
+    value = _optional(g, s, p)
+    if value is None:
+        return False
+    if isinstance(value, RDFLiteral) and isinstance(value.value, bool):
+        return value.value
+    raise RDFSyntaxError(f"Invalid boolean {value}")
+
+
+def _rdf_list(g: Graph, node: Node | None) -> list[Node]:
+    result = []
+    seen: set[Node] = set()
+    while node is not None and node != RDF.nil:
+        if node in seen:
+            raise RDFSyntaxError("Cycle in RDF list")
+        seen.add(node)
+        result.append(_one(g, node, RDF.first))
+        node = _one(g, node, RDF.rest)
+    return result
+
+
+def _iri(n: Node) -> IRI:
+    if not isinstance(n, URIRef):
+        raise RDFSyntaxError(f"Expected an IRI, got {n}")
+    return IRI(str(n))
+
+
+def _variable(g: Graph, node: Node) -> Variable:
+    name = _one(g, node, V.varName)
+    if not isinstance(name, RDFLiteral) or not str(name):
+        raise RDFSyntaxError("Invalid variable name")
+    return Variable(str(name))
+
+
+def _term_to_ast(g: Graph, node: Node) -> RDFTerm:
+    if isinstance(node, DirectionalLiteral):
+        return Literal(node.value, node.language, direction=node.direction)
+    if isinstance(node, RDFLiteral):
+        return Literal(str(node), node.language, IRI(str(node.datatype)) if node.datatype else None)
+    if (node, V.varName, None) in g:
+        return _variable(g, node)
     if isinstance(node, URIRef):
         return IRI(str(node))
-    if isinstance(node, RDFLiteral):
-        dt = IRI(str(node.datatype)) if node.datatype else None
-        return Literal(value=str(node), language=node.language, datatype=dt)
     if isinstance(node, BNode):
-        return BlankNode(label=str(node))
-    raise RDFSyntaxError(f"Unrecognized RDF term: {node!r}")
+        if any((node, p, None) in g for p in (V.subject, V.predicate, V.object_)):
+            t = _head_template(g, node)
+            return TripleTerm(t.subject, t.predicate, t.object)
+        if any(g.predicate_objects(node)):
+            raise RDFSyntaxError(f"Invalid blank-node term {node}")
+        return BlankNode(str(node))
+    raise RDFSyntaxError(f"Unknown RDF term {node}")
 
 
-def _expr_to_ast(graph: Graph, node):
-    """Convert an RDF expression node (sparql:* function or term) to an AST expression."""
-    # A function application: exactly one sparql:* predicate whose object is a list.
-    for pred, obj in graph.predicate_objects(node):
-        pred_str = str(pred)
-        if pred_str.startswith(str(V.SPARQL)):
-            args_nodes = _rdf_list(graph, obj)
-            args = [_expr_to_ast(graph, a) for a in args_nodes]
-            if pred_str in _SPARQL_UNOP and len(args) == 1:
-                return UnaryOp(operator=_SPARQL_UNOP[pred_str], operand=args[0])
-            if pred_str in _SPARQL_BINOP and len(args) == 2:
-                return BinaryOp(operator=_SPARQL_BINOP[pred_str], left=args[0], right=args[1])
-            # Otherwise a named built-in: local name of the sparql: term.
-            fname = pred_str[len(str(V.SPARQL)) :]
-            return BuiltInCall(function_name=fname, arguments=args)
-    # Not a function application: a plain term (variable/IRI/literal).
-    return _term_to_ast(graph, node)
+def _expr_to_ast(g: Graph, node: Node) -> Expression:
+    if isinstance(node, BNode):
+        calls = [(str(p), o) for p, o in g.predicate_objects(node) if p != RDF.type]
+        if len(calls) == 1 and calls[0][0] != str(V.varName):
+            name, args_node = calls[0]
+            args = [_expr_to_ast(g, n) for n in _rdf_list(g, args_node)]
+            if name in _SPARQL_UNOP and len(args) == 1:
+                return UnaryOp(_SPARQL_UNOP[name], args[0])
+            if name in _SPARQL_BINOP and len(args) == 2:
+                return BinaryOp(_SPARQL_BINOP[name], args[0], args[1])
+            if name in _SPARQL_BINOP or name in _SPARQL_UNOP:
+                raise RDFSyntaxError(f"Incorrect arity for {name}")
+            if name.startswith(str(V.SPARQL)):
+                return BuiltInCall(name.removeprefix(str(V.SPARQL)), args)
+            return FunctionCall(IRI(name), args)
+    return _term_to_ast(g, node)
 
 
-def _triple_element(graph, node) -> Optional[tuple]:
-    """Return (s, p, o) AST terms if node encodes a triple pattern/template."""
-    s = graph.value(node, V.subject)
-    p = graph.value(node, V.predicate)
-    o = graph.value(node, V.object_)
-    if s is None and p is None and o is None:
-        return None
-    return (
-        _term_to_ast(graph, s),
-        _term_to_ast(graph, p),
-        _term_to_ast(graph, o),
+def _path(g: Graph, node: Node) -> PropertyPath:
+    inv = _optional(g, node, X.inverse)
+    seq = _optional(g, node, X.sequence)
+    if inv is not None and seq is not None:
+        raise RDFSyntaxError("Ambiguous property path")
+    if inv is not None:
+        return InversePath(_path(g, inv))
+    if seq is not None:
+        parts = [_path(g, n) for n in _rdf_list(g, seq)]
+        if not parts:
+            raise RDFSyntaxError("Empty path")
+        return PathSequence(parts)
+    return _iri(node)
+
+
+def _head_template(g: Graph, node: Node) -> TripleTemplate:
+    pred = _term_to_ast(g, _one(g, node, V.predicate))
+    if not isinstance(pred, (IRI, Variable)):
+        raise RDFSyntaxError("Invalid predicate")
+    return TripleTemplate(
+        _term_to_ast(g, _one(g, node, V.subject)), pred, _term_to_ast(g, _one(g, node, V.object_))
     )
 
 
-def _body_element(graph, node):
-    """Convert one RDF rule-element node to an AST rule body element."""
-    # Filter element.
-    filt = graph.value(node, V.filter_)
-    if filt is not None:
-        return ConditionExpression(expression=_expr_to_ast(graph, filt))
-
-    # Assignment element.
-    asg = graph.value(node, V.assign)
-    if asg is not None:
-        var_node = graph.value(asg, V.assignVar)
-        val_node = graph.value(asg, V.assignValue)
-        variable = _term_to_ast(graph, var_node)
-        expression = _expr_to_ast(graph, val_node)
-        return Assignment(variable=variable, expression=expression)
-
-    # Negation element.
-    neg = graph.value(node, V.not_)
-    if neg is not None:
-        members = _rdf_list(graph, neg)
-        patterns = []
-        for m in members:
-            triple = _triple_element(graph, m)
-            if triple is not None:
-                patterns.append(TriplePattern(subject=triple[0], predicate=triple[1], object=triple[2]))
-            else:
-                filt2 = graph.value(m, V.filter_)
-                if filt2 is not None:
-                    patterns.append(ConditionExpression(expression=_expr_to_ast(graph, filt2)))
-        return NegationElement(body_patterns=patterns)
-
-    # Triple pattern element.
-    triple = _triple_element(graph, node)
-    if triple is not None:
-        return TriplePattern(subject=triple[0], predicate=triple[1], object=triple[2])
-
-    raise RDFSyntaxError(f"Unrecognized rule element: {node!r}")
-
-
-def _head_template(graph, node) -> TripleTemplate:
-    triple = _triple_element(graph, node)
-    if triple is None:
-        raise RDFSyntaxError(f"Head element is not a triple template: {node!r}")
-    return TripleTemplate(subject=triple[0], predicate=triple[1], object=triple[2])
-
-
-def _data_triple(graph, node) -> TripleTemplate:
-    triple = _triple_element(graph, node)
-    if triple is None:
-        raise RDFSyntaxError(f"Data element is not a triple: {node!r}")
-    # Data blocks hold ground triples only: variables are not allowed.
-    if any(isinstance(t, Variable) for t in triple):
-        raise RDFSyntaxError(
-            f"Data-block triple must not contain variables (ground triples only): {node!r}"
+def _body_element(g: Graph, node: Node) -> RuleBodyElement:
+    choices = [p for p in (V.filter_, V.assign, V.not_, V.subject, X.group) if (node, p, None) in g]
+    if len(choices) != 1:
+        raise RDFSyntaxError(f"Unknown or ambiguous rule element {node}")
+    kind = choices[0]
+    value = _one(g, node, kind)
+    if kind == V.filter_:
+        return ConditionExpression(_expr_to_ast(g, value))
+    if kind == V.assign:
+        return Assignment(
+            _variable(g, _one(g, value, V.assignVar)),
+            _expr_to_ast(g, _one(g, value, V.assignValue)),
         )
-    return TripleTemplate(subject=triple[0], predicate=triple[1], object=triple[2])
+    if kind == V.not_:
+        patterns: list[TriplePattern | ConditionExpression] = []
+        for part in _rdf_list(g, value):
+            element = _body_element(g, part)
+            if not isinstance(element, (TriplePattern, ConditionExpression)):
+                raise RDFSyntaxError("Invalid negation pattern")
+            patterns.append(element)
+        return NegationElement(patterns, _bool(g, node, X.ground))
+    if kind == X.group:
+        keys = tuple(_variable(g, k) for k in _rdf_list(g, _one(g, value, X["keys"])))
+        inner: list[TriplePattern | ConditionExpression | Assignment] = []
+        for part in _rdf_list(g, _one(g, value, X.pattern)):
+            element = _body_element(g, part)
+            if not isinstance(element, (TriplePattern, ConditionExpression, Assignment)):
+                raise RDFSyntaxError("Invalid group pattern")
+            inner.append(element)
+        aggs = []
+        for item in _rdf_list(g, _one(g, value, X.aggregations)):
+            var = _variable(g, _one(g, item, X.variable))
+            arg = _one(g, item, X.argument)
+            try:
+                fn = AggregateName(str(_one(g, item, X.function)).removeprefix(str(X)))
+                func = AggregationFunction(
+                    fn, None if arg == X.star else _variable(g, arg), _bool(g, item, X.distinct)
+                )
+            except ValueError as exc:
+                raise RDFSyntaxError(str(exc)) from exc
+            aggs.append(AggregationAssignment(var, func))
+        return GroupElement(keys, tuple(inner), tuple(aggs))
+    pred = _one(g, node, V.predicate)
+    path = _variable(g, pred) if (pred, V.varName, None) in g else _path(g, pred)
+    return TriplePattern(_term_to_ast(g, value), path, _term_to_ast(g, _one(g, node, V.object_)))
 
 
-def _build_rule(graph: Graph, rule_node) -> Rule:
-    body_nodes = _rdf_list(graph, graph.value(rule_node, V.body))
-    head_nodes = _rdf_list(graph, graph.value(rule_node, V.head))
-    body = RuleBody(elements=[_body_element(graph, n) for n in body_nodes])
-    head = RuleHead(templates=[_head_template(graph, n) for n in head_nodes])
-    rule_iri = IRI(str(rule_node)) if isinstance(rule_node, URIRef) else None
-    return Rule(head=head, body=body, iri=rule_iri)
+def _build_rule(g: Graph, node: Node) -> Rule:
+    body = RuleBody([_body_element(g, n) for n in _rdf_list(g, _one(g, node, V.body))])
+    head = RuleHead([_head_template(g, n) for n in _rdf_list(g, _one(g, node, V.head))])
+    base = _optional(g, node, X.base)
+    return Rule(
+        head,
+        body,
+        _iri(node) if isinstance(node, URIRef) else None,
+        evalground=_bool(g, node, X.ground),
+        base=_iri(base) if base else None,
+    )
 
 
 def parse_rdf_rule_set(graph: Graph, extensions: bool = False) -> RuleSet:
-    """
-    Parse an RDF graph containing exactly one ``srl:RuleSet`` into an AST RuleSet.
+    roots = list(graph.subjects(RDF.type, V.RuleSet))
+    if len(roots) != 1:
+        raise RDFSyntaxError("Expected exactly one srl:RuleSet")
+    root = roots[0]
+    imports = [_iri(i) for i in _rdf_list(graph, _optional(graph, root, X.imports))]
+    rs = RuleSet(Prologue(imports=imports), [], [], extensions=extensions)
 
-    When ``extensions`` is true, the opt-in rule-to-shape targeting attachment is
-    recognised: a rule node carrying ``srl:targetShape`` (with an optional
-    ``srl:focusVar``) becomes a ``TargetedRule`` (direction ``rule-to-shape``),
-    and a shape node carrying ``sh:rule``/``srl:rule`` pointing at a rule node
-    becomes a ``TargetedRule`` (direction ``shape-to-rule``). Without the flag,
-    these attachments are ignored (the wrapped rule is treated as a plain rule).
-    """
-    from rdflib.namespace import RDF as _RDF
-
-    rs_nodes = list(graph.subjects(_RDF.type, V.RuleSet))
-    if not rs_nodes:
-        raise RDFSyntaxError("No srl:RuleSet found in graph")
-    rs_node = rs_nodes[0]
-
-    # Rules.
-    rules: List[Rule] = []
-    targeted_rules: List[TargetedRule] = []
-    for rule_node in _rdf_list(graph, graph.value(rs_node, V.rules)):
-        rule = _build_rule(graph, rule_node)
-        target_shape = graph.value(rule_node, V.targetShape) if extensions else None
-        if target_shape is not None:
-            focus_lit = graph.value(rule_node, V.focusVar)
-            focus_name = str(focus_lit) if focus_lit is not None else "this"
-            targeted_rules.append(
-                TargetedRule(
-                    rule=rule,
-                    focus_var=Variable(name=focus_name),
-                    shape=IRI(str(target_shape)),
-                    direction="rule-to-shape",
-                )
+    def add_target(n: Node, shape: Node, direction: str) -> None:
+        if not extensions:
+            raise RDFSyntaxError("Targeted rules require extensions=True")
+        focus = _optional(graph, n, V.focusVar)
+        rs.targeted_rules.append(
+            TargetedRule(
+                _build_rule(graph, n), Variable(str(focus or "this")), _iri(shape), direction
             )
+        )
+
+    for node in _rdf_list(graph, _optional(graph, root, V.rules)):
+        target = _optional(graph, node, V.targetShape)
+        if target is None:
+            rs.rules.append(_build_rule(graph, node))
         else:
-            rules.append(rule)
-
-    # Shape-to-rule attachment: a shape node with sh:rule/srl:rule -> rule node.
-    if extensions:
-        sh_rule = V.SH.rule
-        for pred in (sh_rule, V.rule):
-            for shape_node, rule_node in graph.subject_objects(pred):
-                rule = _build_rule(graph, rule_node)
-                focus_lit = graph.value(rule_node, V.focusVar)
-                focus_name = str(focus_lit) if focus_lit is not None else "this"
-                targeted_rules.append(
-                    TargetedRule(
-                        rule=rule,
-                        focus_var=Variable(name=focus_name),
-                        shape=IRI(str(shape_node)),
-                        direction="shape-to-rule",
-                    )
-                )
-
-    # Data blocks.
-    data_triples = [
-        _data_triple(graph, n) for n in _rdf_list(graph, graph.value(rs_node, V.data))
-    ]
-    data_blocks = [DataBlock(triples=data_triples)] if data_triples else []
-
-    return RuleSet(
-        prologue=Prologue(),
-        rules=rules,
-        data_blocks=data_blocks,
-        targeted_rules=targeted_rules,
-    )
+            add_target(node, target, "rule-to-shape")
+    for pred in (V.SH.rule, V.rule):
+        for shape, n in graph.subject_objects(pred):
+            add_target(n, shape, "shape-to-rule")
+    data = _optional(graph, root, V.data)
+    blocks = _optional(graph, root, X.blocks)
+    if data is not None and blocks is not None:
+        raise RDFSyntaxError("Ambiguous DATA encoding")
+    for block in ([data] if data is not None else _rdf_list(graph, blocks)):
+        triples = [_head_template(graph, n) for n in _rdf_list(graph, block)]
+        if any(_variables_in_pattern(t) for t in triples):
+            raise RDFSyntaxError("DATA must be ground")
+        rs.data_blocks.append(DataBlock(triples))
+    return rs
 
 
-def parse_rdf_file(path: str, fmt: Optional[str] = None, extensions: bool = False) -> RuleSet:
-    """Parse an SRL/RDF file (Turtle by default) into an AST RuleSet."""
-    graph = Graph()
-    graph.parse(path, format=fmt or "turtle")
-    return parse_rdf_rule_set(graph, extensions=extensions)
+def parse_rdf_file(path: str, fmt: str | None = None, extensions: bool = False) -> RuleSet:
+    rs = parse_rdf_rule_set(load_graph(path, format=fmt), extensions)
+    rs.source = Path(path).resolve().as_uri()
+    return rs

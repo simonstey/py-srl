@@ -5,9 +5,10 @@ Beyond a plain evaluate(), the engine exposes:
 
     evaluate_with_provenance(graph)  -> (graph, [(triple, rule_index, stratum)])
     get_stratum_info()               -> rule indices grouped by evaluation layer
-    evaluate(inplace=False, results_only=True) -> only the NEW triples
+    infer(graph) -> new triples
+    query(graph, goal) -> visible solution mappings over the combined graph
 
-This example uses all three to explain *why* each triple exists.
+This example uses these methods to explain *why* each triple exists.
 """
 
 from rdflib import Graph, Namespace
@@ -64,8 +65,13 @@ for layer_num, rule_indices in enumerate(engine.get_stratum_info()):
     print(f"  stratum {layer_num}: {names}")
 
 # --- results_only: just the inferred/new triples (requires inplace=False). ---
-only_new = engine.evaluate(graph, inplace=False, results_only=True)
-only_new.bind("ex", EX)  # evaluate() drops custom prefixes; rebind for compact output
+only_new = engine.infer(graph)
+assert set(only_new) == set(engine.evaluate(graph, inplace=False, results_only=True))
+assert {row["a"] for row in engine.query(graph, "{ ex:Alice ex:ancestor ?a }")} == {
+    EX.Bob,
+    EX.Carol,
+}
+only_new.bind("ex", EX)  # compact output
 print(f"\nresults_only=True yields {len(only_new)} newly inferred triple(s):")
 for s, p, o in sorted(only_new):
     print(
@@ -74,7 +80,7 @@ for s, p, o in sorted(only_new):
 
 # --- Provenance: attribute every triple to the rule (and stratum) that made it. ---
 full_graph, provenance = engine.evaluate_with_provenance(graph, inplace=False)
-full_graph.bind("ex", EX)  # evaluate() drops custom prefixes; rebind for compact output
+full_graph.bind("ex", EX)  # compact output
 print("\nProvenance (triple -> rule that inferred it):")
 for triple, rule_idx, stratum in provenance:
     s, p, o = triple

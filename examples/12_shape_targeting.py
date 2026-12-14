@@ -1,7 +1,7 @@
 """
 Example 12: Rule-to-Shape Targeting (opt-in extension)
 
-This is NOT part of the SRL spec -- it is an opt-in extension that scopes a rule
+This project extension sits outside SPARQL 1.2 RL. It scopes a rule
 to the focus nodes of a SHACL shape:
 
     RULE ex:r FOR ?this IN ex:Shape { head } WHERE { body }

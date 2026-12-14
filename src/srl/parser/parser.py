@@ -1,162 +1,86 @@
-"""
-Main parser class for SHACL 1.2 Rules (Shape Rule Language).
-"""
+"""SPARQL 1.2 RL syntax parsing. Validation is a separate operation."""
 
+import warnings
+from functools import lru_cache
 from pathlib import Path
+from typing import cast
 
-from lark import Lark, UnexpectedInput, UnexpectedToken, UnexpectedCharacters
+from lark import Lark, UnexpectedInput
+from lark.exceptions import VisitError
 
+from ..ast import Prologue, RuleBody, RuleSet, WellFormednessError
 from .transformer import SRLTransformer
-from ..ast import RuleSet
 
 
 class ParseError(Exception):
     """Raised when parsing fails."""
-    pass
 
 
 class ExtensionError(Exception):
     """Raised when an opt-in extension feature is used without enabling it."""
-    pass
 
 
-def _build_extended_grammar(base_grammar: str, ext_grammar: str) -> str:
-    """Combine the base grammar with the opt-in extension productions.
-
-    The extension file redefines ``rule1``/``rule2`` (to accept an optional
-    ``FOR Var IN iri`` focus clause) and adds a ``for_clause`` production. Lark
-    forbids duplicate rule definitions, so the base ``rule1:``/``rule2:`` lines
-    are replaced in place with the extension versions and ``for_clause`` is
-    appended. The base grammar file itself is never modified.
-    """
-    ext_productions: dict[str, str] = {}
-    extra_lines: list[str] = []
-    for line in ext_grammar.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        name = stripped.split(":", 1)[0].strip()
-        if name in ("rule1", "rule2"):
-            ext_productions[name] = stripped
-        else:
-            extra_lines.append(stripped)
-
-    out_lines = []
-    for line in base_grammar.splitlines():
-        name = line.split(":", 1)[0].strip()
-        if name in ext_productions:
-            out_lines.append(ext_productions.pop(name))
-        else:
-            out_lines.append(line)
-
-    # Any ext production that had no base counterpart is appended as well.
-    out_lines.extend(ext_productions.values())
-    out_lines.extend(extra_lines)
-    return "\n".join(out_lines)
+@lru_cache(maxsize=4)
+def _grammar(extensions: bool, legacy: bool) -> Lark:
+    resources = ["grammar.lark"]
+    if legacy:
+        resources.append("grammar-legacy.lark")
+    if extensions:
+        resources.append("grammar-ext.lark")
+    grammar = "\n".join(
+        Path(__file__).with_name(name).read_text(encoding="utf-8") for name in resources
+    )
+    if legacy and extensions:
+        grammar += '\n%override rule2: "IF"i body_pattern "THEN"i iri? for_clause? head_template'
+    return Lark(
+        grammar, start=["rule_set", "body_pattern"], parser="lalr", propagate_positions=True
+    )
 
 
 class SRLParser:
-    """
-    Parser for the Shape Rule Language (SRL).
+    """Parse SPARQL-RL, with independent opt-ins for targeting and legacy syntax."""
 
-    Uses Lark parser with EBNF grammar from Section 6 of the specification.
-
-    When ``extensions=True`` the parser additionally accepts the opt-in
-    rule-to-shape targeting clause ``RULE iri? FOR Var IN iri { ... } WHERE
-    { ... }`` (and the ``IF ... THEN`` analogue), building ``TargetedRule``
-    nodes. This is NOT part of the SRL spec; the default (flag-off) grammar
-    stays byte-for-byte spec-conformant.
-    """
-
-    def __init__(self, extensions: bool = False):
-        """Initialize the parser with the SRL grammar.
-
-        Args:
-            extensions: Enable the opt-in ``FOR ?v IN <shape>`` targeting clause.
-        """
+    def __init__(self, extensions: bool = False, legacy: bool = False) -> None:
         self.extensions = extensions
-        base_dir = Path(__file__).parent
-        grammar_path = base_dir / "grammar.lark"
-
-        try:
-            with open(grammar_path, 'r', encoding='utf-8') as f:
-                grammar = f.read()
-        except FileNotFoundError:
-            raise ParseError(f"Grammar file not found: {grammar_path}")
-
-        if extensions:
-            ext_path = base_dir / "grammar-ext.lark"
-            try:
-                with open(ext_path, 'r', encoding='utf-8') as f:
-                    ext_grammar = f.read()
-            except FileNotFoundError:
-                raise ParseError(f"Extension grammar file not found: {ext_path}")
-            grammar = _build_extended_grammar(grammar, ext_grammar)
-
-        try:
-            self.parser = Lark(
-                grammar,
-                start='rule_set',
-                parser='lalr',  # LALR(1) parser for efficiency
-                transformer=SRLTransformer(extensions=extensions),
+        self.legacy = legacy
+        if legacy:
+            warnings.warn(
+                "Legacy syntax will be removed after this compatibility cycle",
+                DeprecationWarning,
+                stacklevel=2,
             )
-        except Exception as e:
-            raise ParseError(f"Failed to initialize parser: {e}")
-    
-    def parse(self, text: str) -> RuleSet:
-        """
-        Parse SRL text into an AST RuleSet.
-        
-        Args:
-            text: SRL source code
-            
-        Returns:
-            RuleSet AST node
-            
-        Raises:
-            ParseError: If parsing fails
-        """
+        self.parser = _grammar(extensions, legacy)
+
+    def _parse(
+        self, text: str, start: str, source: str | None, context: Prologue | None = None
+    ) -> object:
         try:
-            return self.parser.parse(text)
-        except UnexpectedToken as e:
+            text.encode("utf-8")
+            tree = self.parser.parse(text, start=start)
+            transformer = SRLTransformer(self.extensions, source, context)
+            return transformer.transform(tree)
+        except UnexpectedInput as exc:
             raise ParseError(
-                f"Unexpected token '{e.token}' at line {e.line}, column {e.column}"
-            ) from e
-        except UnexpectedCharacters as e:
-            raise ParseError(
-                f"Unexpected character at line {e.line}, column {e.column}"
-            ) from e
-        except UnexpectedInput as e:
-            line = e.line
-            column = e.column
-            expected = ', '.join(e.expected) if hasattr(e, 'expected') else 'unknown'
-            raise ParseError(
-                f"Unexpected input at line {line}, column {column}. "
-                f"Expected: {expected}"
-            ) from e
-        except Exception as e:
-            raise ParseError(f"Parse error: {e}") from e
-    
-    def parse_file(self, filepath: str) -> RuleSet:
-        """
-        Parse an SRL file into an AST RuleSet.
-        
-        Args:
-            filepath: Path to SRL file
-            
-        Returns:
-            RuleSet AST node
-            
-        Raises:
-            ParseError: If parsing fails
-            FileNotFoundError: If file doesn't exist
-        """
-        try:
-            with open(filepath, 'r', encoding='utf-8') as f:
-                text = f.read()
-        except FileNotFoundError:
-            raise FileNotFoundError(f"File not found: {filepath}")
-        except Exception as e:
-            raise ParseError(f"Failed to read file: {e}")
-        
-        return self.parse(text)
+                f"{source or '<input>'}:{exc.line}:{exc.column}: {exc.get_context(text)}"
+            ) from exc
+        except VisitError as exc:
+            # A transformer bug must not count as a successful negative syntax case.
+            if not isinstance(exc.orig_exc, (ValueError, WellFormednessError)):
+                raise
+            raise ParseError(f"{source or '<input>'}: {exc}") from exc
+        except ValueError as exc:
+            raise ParseError(f"{source or '<input>'}: {exc}") from exc
+
+    def parse(self, text: str, *, source: str | None = None) -> RuleSet:
+        rules = cast(RuleSet, self._parse(text, "rule_set", source))
+        rules.source = source
+        rules.extensions = self.extensions
+        rules.legacy = self.legacy
+        return rules
+
+    def parse_goal(self, text: str, context: Prologue) -> RuleBody:
+        return cast(RuleBody, self._parse(text, "body_pattern", None, context))
+
+    def parse_file(self, filepath: str | Path) -> RuleSet:
+        path = Path(filepath).resolve()
+        return self.parse(path.read_text(encoding="utf-8-sig"), source=path.as_uri())

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-SHACL 1.2 Rules Test Suite Runner and EARL Report Generator
+SPARQL 1.2 RL Test Suite Runner and EARL Report Generator
 
-This script runs all SHACL Rules tests from the W3C test suite against
+This script runs all SPARQL-RL tests from the W3C test suite against
 the shacl-rules library and generates an EARL implementation report.
 
 Usage:
@@ -12,6 +12,7 @@ Usage:
 """
 
 import argparse
+import base64
 import html as _html
 import json
 import sys
@@ -22,7 +23,6 @@ from pathlib import Path
 from typing import List, Optional
 
 from rdflib import BNode, Graph, Literal, Namespace, URIRef
-from rdflib.compare import isomorphic
 from rdflib.namespace import DCTERMS, FOAF, RDF, XSD
 
 # Import the shacl-rules library
@@ -34,15 +34,24 @@ from srl import (
     WellFormednessError,
 )
 from srl import __version__ as SRL_VERSION
+from srl import graphs_isomorphic as isomorphic
 from srl import (
+    load_graph,
+    serialize_graph,
     validate_rule_well_formedness,
 )
+
+REVISION = json.loads(Path(__file__).with_name("w3c-baseline.json").read_text(encoding="utf8"))[
+    "revision"
+]
+UPSTREAM = "https://github.com/w3c/data-shapes/tree/" + REVISION
 
 # Namespaces for EARL and test manifest
 EARL = Namespace("http://www.w3.org/ns/earl#")
 DOAP = Namespace("http://usefulinc.com/ns/doap#")
 MF = Namespace("http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#")
-SRT = Namespace("http://www.w3.org/ns/shacl-rules-test#")
+SRT = Namespace("http://www.w3.org/ns/sparql-rl-tests#")
+EXT = Namespace("http://www.w3.org/ns/shacl-rules-test#")
 
 
 class TestOutcome(Enum):
@@ -56,7 +65,7 @@ class TestOutcome(Enum):
 
 
 class TestType(Enum):
-    """Test type enumeration for SHACL Rules tests."""
+    """Test type enumeration for SPARQL-RL tests."""
 
     POSITIVE_SYNTAX = "RulesPositiveSyntaxTest"
     NEGATIVE_SYNTAX = "RulesNegativeSyntaxTest"
@@ -65,6 +74,7 @@ class TestType(Enum):
     POSITIVE_STRATIFICATION = "RulesPositiveStratificationTest"
     NEGATIVE_STRATIFICATION = "RulesNegativeStratificationTest"
     EVAL = "RulesEvalTest"
+    LEGACY = "LegacyCompatibility"
     TARGETING_EVAL = "RulesTargetingEvalTest"
 
 
@@ -99,7 +109,10 @@ CATEGORY_ORDER = [
     ("Well-formedness", [TestType.POSITIVE_WELLFORMEDNESS, TestType.NEGATIVE_WELLFORMEDNESS]),
     ("Stratification", [TestType.POSITIVE_STRATIFICATION, TestType.NEGATIVE_STRATIFICATION]),
     ("Evaluation", [TestType.EVAL]),
-    ("Targeting extension (opt-in, NOT W3C-spec)", [TestType.TARGETING_EVAL]),
+    ("Illustrative uses", [TestType.EVAL]),
+    ("Specification examples", [TestType.EVAL]),
+    ("Targeting extension (opt-in)", [TestType.TARGETING_EVAL]),
+    ("Legacy syntax (opt-in)", [TestType.LEGACY]),
 ]
 OUTCOME_BADGE = {
     TestOutcome.PASSED: "✅",
@@ -110,360 +123,111 @@ OUTCOME_BADGE = {
 }
 
 
-class TestManifestParser:
-    """Parses SHACL Rules test manifests."""
+def official(test: TestEntry) -> bool:
+    return test.test_type not in (TestType.TARGETING_EVAL, TestType.LEGACY)
 
+
+class TestManifestParser:
     def __init__(self, manifest_path: Path):
         self.manifest_path = manifest_path
-        self.base_path = manifest_path.parent
-        self.graph = Graph()
 
     def parse(self) -> List[TestEntry]:
-        """Parse the main manifest and all included sub-manifests."""
-        self.graph.parse(self.manifest_path, format="turtle")
-
-        # Find included manifests
+        graph = Graph().parse(self.manifest_path, format="turtle")
+        (manifest,) = graph.subjects(RDF.type, MF.Manifest)
         tests = []
-
-        # Process includes
-        manifest_uri = self._get_manifest_uri()
-        for included in self.graph.objects(manifest_uri, MF.include):
-            if isinstance(included, BNode):
-                # It's an RDF list
-                for item in self._parse_rdf_list(included):
-                    included_path = self._resolve_path(item)
-                    if included_path.exists():
-                        sub_parser = TestManifestParser(included_path)
-                        tests.extend(sub_parser.parse())
-            else:
-                # It's a direct reference
-                included_path = self._resolve_path(included)
-                if included_path.exists():
-                    sub_parser = TestManifestParser(included_path)
-                    tests.extend(sub_parser.parse())
-
-        # Process entries in this manifest
-        for entry_list in self.graph.objects(manifest_uri, MF.entries):
-            for entry_uri in self._parse_rdf_list(entry_list):
-                test = self._parse_test_entry(entry_uri)
-                if test:
-                    tests.append(test)
-
+        for includes in graph.objects(manifest, MF.include):
+            for uri in graph.items(includes) if isinstance(includes, BNode) else [includes]:
+                tests.extend(TestManifestParser(Path.from_uri(str(uri))).parse())
+        for entries in graph.objects(manifest, MF.entries):
+            for uri in graph.items(entries):
+                (kind,) = graph.objects(uri, RDF.type)
+                ns = EXT if kind == EXT.RulesTargetingEvalTest else SRT
+                tt = TestType(str(kind).removeprefix(str(ns)))
+                if tt == TestType.LEGACY or (tt == TestType.TARGETING_EVAL and ns != EXT):
+                    raise ValueError(f"Unsupported manifest test type {kind}")
+                action = graph.value(uri, MF.action)
+                if action is None:
+                    raise ValueError(f"Missing action on {uri}")
+                test = TestEntry(uri, str(graph.value(uri, MF.name) or uri), tt, action)
+                refs = [action]
+                if tt in (TestType.EVAL, TestType.TARGETING_EVAL):
+                    test.action = None
+                    test.action_ruleset = graph.value(action, ns.ruleset)
+                    test.action_data = graph.value(action, ns.data)
+                    test.result = graph.value(uri, MF.result)
+                    refs = [test.action_ruleset, test.action_data, test.result]
+                    if tt == TestType.TARGETING_EVAL:
+                        test.action_shapes = graph.value(action, ns.shapes)
+                        refs.append(test.action_shapes)
+                for ref in refs:
+                    if not ref or not Path.from_uri(str(ref)).is_file():
+                        raise FileNotFoundError(f"{uri} missing fixture {ref}")
+                tests.append(test)
+        if not tests:
+            raise ValueError(f"Empty manifest {manifest}")
         return tests
-
-    def _get_manifest_uri(self) -> URIRef:
-        """Get the manifest URI."""
-        for s in self.graph.subjects(RDF.type, MF.Manifest):
-            return s
-        # Try with empty relative URI
-        for s, p, o in self.graph.triples((None, RDF.type, MF.Manifest)):
-            return s
-        return URIRef("")
-
-    def _parse_rdf_list(self, list_node) -> List[URIRef]:
-        """Parse an RDF list into a Python list."""
-        items = []
-        current = list_node
-        while current and current != RDF.nil:
-            first = self.graph.value(current, RDF.first)
-            if first:
-                items.append(first)
-            current = self.graph.value(current, RDF.rest)
-        return items
-
-    def _resolve_path(self, uri: URIRef) -> Path:
-        """Resolve a URI to a file path relative to the manifest."""
-        uri_str = str(uri)
-        if uri_str.startswith("file:///"):
-            # Windows: file:///C:/... -> C:/...
-            # Unix: file:///path/... -> /path/...
-            path_str = uri_str[8:]
-            # On Windows, check if it starts with a drive letter
-            if len(path_str) >= 2 and path_str[1] == ":":
-                return Path(path_str)
-            # On Unix, preserve the leading slash
-            return Path("/" + path_str)
-        if uri_str.startswith("file://"):
-            return Path(uri_str[7:])
-        # Handle relative URIs
-        if not uri_str.startswith("http"):
-            return self.base_path / uri_str
-        # Handle remote URIs by extracting file name
-        return self.base_path / uri_str.split("/")[-1]
-
-    def _parse_test_entry(self, uri: URIRef) -> Optional[TestEntry]:
-        """Parse a single test entry."""
-        # Determine test type
-        test_type = None
-        for rdf_type in self.graph.objects(uri, RDF.type):
-            type_str = str(rdf_type).split("#")[-1]
-            for tt in TestType:
-                if tt.value == type_str:
-                    test_type = tt
-                    break
-            if test_type:
-                break
-
-        if not test_type:
-            return None
-
-        # Get test name
-        name = str(self.graph.value(uri, MF.name) or uri.split("#")[-1])
-
-        # Get action
-        action = self.graph.value(uri, MF.action)
-
-        action_ruleset = None
-        action_data = None
-        result = None
-
-        action_shapes = None
-        if test_type in (TestType.EVAL, TestType.TARGETING_EVAL):
-            # Action is a blank node with ruleset + data (+ shapes for targeting).
-            if action:
-                action_ruleset = self.graph.value(action, SRT.ruleset)
-                action_data = self.graph.value(action, SRT.data)
-                action_shapes = self.graph.value(action, SRT.shapes)
-            result = self.graph.value(uri, MF.result)
-
-        return TestEntry(
-            uri=uri,
-            name=name,
-            test_type=test_type,
-            action=action if test_type not in (TestType.EVAL, TestType.TARGETING_EVAL) else None,
-            action_ruleset=action_ruleset,
-            action_data=action_data,
-            result=result,
-            action_shapes=action_shapes,
-        )
 
 
 class SHACLRulesTestRunner:
-    """Runs SHACL Rules tests using the shacl-rules library."""
+    """Each negative case must reach the expected processing stage."""
 
     def __init__(self, base_path: Path):
         self.base_path = base_path
         self.parser = SRLParser()
 
+    @staticmethod
+    def _resolve_file(uri: URIRef) -> Path:
+        return Path.from_uri(str(uri))
+
+    @staticmethod
+    def _read_file(path: Path) -> str:
+        return path.read_text(encoding="utf-8")
+
     def run_test(self, test: TestEntry) -> TestResult:
-        """Run a single test and return the result."""
+        kind = test.test_type
+        negative = {
+            TestType.NEGATIVE_SYNTAX: ("syntax", ParseError),
+            TestType.NEGATIVE_WELLFORMEDNESS: ("well-formedness", WellFormednessError),
+            TestType.NEGATIVE_STRATIFICATION: ("stratification", StratificationError),
+        }
+        ext = kind == TestType.TARGETING_EVAL
+        stage = "syntax"
         try:
-            if test.test_type == TestType.POSITIVE_SYNTAX:
-                return self._run_positive_syntax_test(test)
-            elif test.test_type == TestType.NEGATIVE_SYNTAX:
-                return self._run_negative_syntax_test(test)
-            elif test.test_type == TestType.POSITIVE_WELLFORMEDNESS:
-                return self._run_positive_wellformedness_test(test)
-            elif test.test_type == TestType.NEGATIVE_WELLFORMEDNESS:
-                return self._run_negative_wellformedness_test(test)
-            elif test.test_type == TestType.POSITIVE_STRATIFICATION:
-                return self._run_positive_stratification_test(test)
-            elif test.test_type == TestType.NEGATIVE_STRATIFICATION:
-                return self._run_negative_stratification_test(test)
-            elif test.test_type == TestType.EVAL:
-                return self._run_eval_test(test)
-            elif test.test_type == TestType.TARGETING_EVAL:
-                return self._run_targeting_eval_test(test)
-            else:
-                return TestResult(
-                    test=test,
-                    outcome=TestOutcome.INAPPLICABLE,
-                    message=f"Unknown test type: {test.test_type}",
-                )
-        except Exception as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Unexpected error: {str(e)}",
-            )
-
-    def _resolve_file(self, uri: URIRef) -> Path:
-        """Resolve a URI to a file path."""
-        uri_str = str(uri)
-        # Handle file:// URIs
-        if uri_str.startswith("file:///"):
-            # Windows: file:///C:/... -> C:/...
-            # Unix: file:///path/... -> /path/...
-            path_str = uri_str[8:]
-            # On Windows, check if it starts with a drive letter
-            if len(path_str) >= 2 and path_str[1] == ":":
-                return Path(path_str)
-            # On Unix, preserve the leading slash
-            return Path("/" + path_str)
-        if uri_str.startswith("file://"):
-            return Path(uri_str[7:])
-        # Handle relative URIs
-        if not uri_str.startswith("http"):
-            return self.base_path / uri_str
-        # Extract filename from URI
-        filename = uri_str.split("/")[-1]
-        return self.base_path / filename
-
-    def _read_file(self, file_path: Path) -> str:
-        """Read file contents."""
-        with open(file_path, "r", encoding="utf-8") as f:
-            return f.read()
-
-    def _run_positive_syntax_test(self, test: TestEntry) -> TestResult:
-        """Run a positive syntax test - parsing should succeed."""
-        try:
-            file_path = self._resolve_file(test.action)
-            content = self._read_file(file_path)
-            self.parser.parse(content)
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except ParseError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Parse error (expected success): {str(e)}",
-            )
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
-
-    def _run_negative_syntax_test(self, test: TestEntry) -> TestResult:
-        """Run a negative syntax test - parsing should fail."""
-        try:
-            file_path = self._resolve_file(test.action)
-            content = self._read_file(file_path)
-            self.parser.parse(content)
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message="Parse succeeded (expected failure)",
-            )
-        except ParseError:
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
-
-    def _run_positive_wellformedness_test(self, test: TestEntry) -> TestResult:
-        """Run a positive well-formedness test - validation should succeed."""
-        try:
-            file_path = self._resolve_file(test.action)
-            content = self._read_file(file_path)
-            rule_set = self.parser.parse(content)
-
-            # Validate well-formedness for each rule
-            for rule in rule_set.rules:
-                validate_rule_well_formedness(rule)
-
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except ParseError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Parse error: {str(e)}",
-            )
-        except WellFormednessError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Well-formedness error (expected success): {str(e)}",
-            )
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
-
-    def _run_negative_wellformedness_test(self, test: TestEntry) -> TestResult:
-        """Run a negative well-formedness test - validation should fail."""
-        try:
-            file_path = self._resolve_file(test.action)
-            content = self._read_file(file_path)
-            rule_set = self.parser.parse(content)
-
-            # Validate well-formedness for each rule
-            for rule in rule_set.rules:
-                validate_rule_well_formedness(rule)
-
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message="Well-formedness validation passed (expected failure)",
-            )
-        except WellFormednessError:
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except ParseError:
-            # Parse error counts as well-formedness failure
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
-
-    def _run_positive_stratification_test(self, test: TestEntry) -> TestResult:
-        """Run a positive stratification test - stratification should succeed."""
-        try:
-            file_path = self._resolve_file(test.action)
-            content = self._read_file(file_path)
-            rule_set = self.parser.parse(content)
-
-            # Create engine and attempt stratification
-            engine = RuleEngine(rule_set)
-            engine.stratify()
-
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except ParseError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Parse error: {str(e)}",
-            )
-        except StratificationError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Stratification error (expected success): {str(e)}",
-            )
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
-
-    def _run_negative_stratification_test(self, test: TestEntry) -> TestResult:
-        """Run a negative stratification test - stratification should fail."""
-        try:
-            file_path = self._resolve_file(test.action)
-            content = self._read_file(file_path)
-            rule_set = self.parser.parse(content)
-
-            # Create engine and attempt stratification
-            engine = RuleEngine(rule_set)
-            engine.stratify()
-
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message="Stratification succeeded (expected failure)",
-            )
-        except StratificationError:
-            return TestResult(test=test, outcome=TestOutcome.PASSED)
-        except ParseError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Parse error (could not test stratification): {str(e)}",
-            )
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
+            parser = SRLParser(extensions=True) if ext else self.parser
+            if kind == TestType.LEGACY:
+                parser = SRLParser(legacy=True)
+                try:
+                    self.parser.parse_file(self._resolve_file(test.action))
+                except ParseError:
+                    pass
+                else:
+                    return TestResult(test, TestOutcome.FAILED, "syntax: expected strict rejection")
+            rules = parser.parse_file(str(self._resolve_file(test.action or test.action_ruleset)))
+            if kind not in CATEGORY_ORDER[0][1]:
+                stage = "well-formedness"
+                for rule in rules.rules:
+                    validate_rule_well_formedness(rule)
+                if kind not in CATEGORY_ORDER[1][1]:
+                    stage = "stratification"
+                    shapes = load_graph(self._resolve_file(test.action_shapes)) if ext else None
+                    engine = RuleEngine(rules, extensions=ext, shapes_graph=shapes)
+                    engine.stratify()
+                    if kind in (TestType.EVAL, TestType.TARGETING_EVAL):
+                        stage = "evaluation"
+                        data = load_graph(self._resolve_file(test.action_data))
+                        expected = load_graph(self._resolve_file(test.result))
+                        return self._compare_inferred(test, engine.infer(data), expected)
+        except Exception as exc:
+            if (
+                kind in negative
+                and negative[kind][0] == stage
+                and isinstance(exc, negative[kind][1])
+            ):
+                return TestResult(test, TestOutcome.PASSED)
+            return TestResult(test, TestOutcome.FAILED, f"{stage}: {exc}")
+        if kind in negative:
+            return TestResult(test, TestOutcome.FAILED, f"{stage}: expected rejection")
+        return TestResult(test, TestOutcome.PASSED)
 
     @staticmethod
     def _serialize_inferred(inferred_graph: Graph, expected_graph: Graph) -> Optional[str]:
@@ -477,7 +241,7 @@ class SHACLRulesTestRunner:
                 inferred_graph.bind(prefix, ns, replace=False)
             body = "\n".join(
                 line
-                for line in inferred_graph.serialize(format="turtle").splitlines()
+                for line in serialize_graph(inferred_graph).splitlines()
                 if not line.startswith("@prefix") and line.strip()
             ).strip()
             return body or "# (no triples inferred)"
@@ -493,7 +257,7 @@ class SHACLRulesTestRunner:
             return TestResult(test=test, outcome=TestOutcome.PASSED, inferred=inferred_ttl)
         expected_count = len(expected_graph)
         actual_count = len(inferred_graph)
-        msg = f"Graph mismatch: expected {expected_count} inferred triples, got {actual_count}"
+        msg = f"evaluation: expected {expected_count} inferred triples, got {actual_count}"
         missing = [t for t in expected_graph if t not in inferred_graph]
         extra = [t for t in inferred_graph if t not in expected_graph]
         if missing:
@@ -501,111 +265,6 @@ class SHACLRulesTestRunner:
         if extra:
             msg += f"; extra: {len(extra)}"
         return TestResult(test=test, outcome=TestOutcome.FAILED, message=msg, inferred=inferred_ttl)
-
-    def _run_eval_test(self, test: TestEntry) -> TestResult:
-        """
-        Run an evaluation test.
-
-        The result file contains only the inferred triples.
-        We evaluate the rules on the data graph and compute the difference
-        (inferred triples = result graph - original data graph).
-        """
-        try:
-            # Load ruleset
-            ruleset_path = self._resolve_file(test.action_ruleset)
-            ruleset_content = self._read_file(ruleset_path)
-            rule_set = self.parser.parse(ruleset_content)
-
-            # Load data graph
-            data_path = self._resolve_file(test.action_data)
-            data_graph = Graph()
-            data_graph.parse(data_path, format="turtle")
-            original_count = len(data_graph)
-
-            # Load expected result (inferred triples only)
-            result_path = self._resolve_file(test.result)
-            expected_graph = Graph()
-            expected_graph.parse(result_path, format="turtle")
-
-            # Evaluate rules
-            engine = RuleEngine(rule_set)
-            result_graph = engine.evaluate(data_graph, inplace=False)
-
-            # Compute inferred triples (result - original data)
-            inferred_graph = Graph()
-            for triple in result_graph:
-                if triple not in data_graph:
-                    inferred_graph.add(triple)
-
-            # Compare inferred triples with expected
-            return self._compare_inferred(test, inferred_graph, expected_graph)
-        except ParseError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Parse error: {str(e)}",
-            )
-        except StratificationError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.FAILED,
-                message=f"Stratification error: {str(e)}",
-            )
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Test file not found: {str(e)}",
-            )
-        except Exception as e:
-            return TestResult(
-                test=test,
-                outcome=TestOutcome.CANT_TELL,
-                message=f"Evaluation error: {str(e)}",
-            )
-
-    def _run_targeting_eval_test(self, test: TestEntry) -> TestResult:
-        """Run a FOR-IN rule-to-shape targeting eval test (opt-in extension).
-
-        Parses the ruleset with extensions enabled, loads data + shapes graphs,
-        evaluates with a shapes graph, and compares the inferred triples
-        (result - data) to the expected graph.
-        """
-        try:
-            ext_parser = SRLParser(extensions=True)
-            ruleset_content = self._read_file(self._resolve_file(test.action_ruleset))
-            rule_set = ext_parser.parse(ruleset_content)
-
-            data_graph = Graph()
-            data_graph.parse(self._resolve_file(test.action_data), format="turtle")
-
-            shapes_graph = Graph()
-            shapes_graph.parse(self._resolve_file(test.action_shapes), format="turtle")
-
-            expected_graph = Graph()
-            expected_graph.parse(self._resolve_file(test.result), format="turtle")
-
-            engine = RuleEngine(rule_set, extensions=True, shapes_graph=shapes_graph)
-            result_graph = engine.evaluate(data_graph, inplace=False)
-
-            inferred_graph = Graph()
-            for triple in result_graph:
-                if triple not in data_graph:
-                    inferred_graph.add(triple)
-
-            return self._compare_inferred(test, inferred_graph, expected_graph)
-        except ParseError as e:
-            return TestResult(
-                test=test, outcome=TestOutcome.FAILED, message=f"Parse error: {str(e)}"
-            )
-        except FileNotFoundError as e:
-            return TestResult(
-                test=test, outcome=TestOutcome.CANT_TELL, message=f"Test file not found: {str(e)}"
-            )
-        except Exception as e:
-            return TestResult(
-                test=test, outcome=TestOutcome.CANT_TELL, message=f"Evaluation error: {str(e)}"
-            )
 
 
 class EARLReportGenerator:
@@ -639,8 +298,16 @@ class EARLReportGenerator:
 
     def _create_project_and_assertor(self):
         """Create the DOAP project and assertor information."""
-        # Create project (test subject)
+        # Record the exact language and test revisions with the project.
         self.project_uri = URIRef(self.project_homepage + "#project")
+        self.graph.add((self.project_uri, DCTERMS.conformsTo, URIRef(UPSTREAM + "/sparql12-rl")))
+        self.graph.add(
+            (
+                self.project_uri,
+                DCTERMS.source,
+                URIRef(UPSTREAM + "/shacl12-test-suite/tests/sparql-rl"),
+            )
+        )
         self.graph.add((self.project_uri, RDF.type, DOAP.Project))
         self.graph.add((self.project_uri, RDF.type, EARL.TestSubject))
         self.graph.add((self.project_uri, RDF.type, EARL.Software))
@@ -652,7 +319,7 @@ class EARLReportGenerator:
             (
                 self.project_uri,
                 DOAP.description,
-                Literal("Python SHACL 1.2 Rules (SRL) Parser and Evaluation Engine"),
+                Literal("Python SPARQL 1.2 RL (SRL) Parser and Evaluation Engine"),
             )
         )
 
@@ -669,12 +336,12 @@ class EARLReportGenerator:
         self.assertor_uri = URIRef(self.project_homepage + "#test-runner")
         self.graph.add((self.assertor_uri, RDF.type, EARL.Assertor))
         self.graph.add((self.assertor_uri, RDF.type, EARL.Software))
-        self.graph.add((self.assertor_uri, DCTERMS.title, Literal("SHACL Rules Test Runner")))
+        self.graph.add((self.assertor_uri, DCTERMS.title, Literal("SPARQL-RL Test Runner")))
         self.graph.add(
             (
                 self.assertor_uri,
                 DCTERMS.description,
-                Literal("Automated test runner for W3C SHACL 1.2 Rules test suite"),
+                Literal("Automated test runner for W3C SPARQL 1.2 RL test suite"),
             )
         )
 
@@ -694,6 +361,8 @@ class EARLReportGenerator:
 
     def add_result(self, result: TestResult):
         """Add a test result as an EARL assertion."""
+        if not official(result.test):
+            return
         # Create assertion
         assertion = BNode()
         self.graph.add((assertion, RDF.type, EARL.Assertion))
@@ -749,7 +418,8 @@ def collect_source_snippets(runner: "SHACLRulesTestRunner", test: TestEntry) -> 
         if ref is None:
             continue
         try:
-            snippets.append((label, runner._read_file(runner._resolve_file(ref))))
+            text = runner._read_file(runner._resolve_file(ref))
+            snippets.append((label, text if text.strip() else "# (empty file)"))
         except OSError:
             continue
     return snippets
@@ -769,25 +439,32 @@ class MarkdownReportGenerator:
         self.runner = runner
 
     def _counts(self):
-        passed = sum(1 for r in self.results if r.outcome == TestOutcome.PASSED)
-        failed = sum(1 for r in self.results if r.outcome == TestOutcome.FAILED)
-        other = len(self.results) - passed - failed
+        passed = sum(
+            1 for r in self.results if official(r.test) and r.outcome == TestOutcome.PASSED
+        )
+        failed = sum(
+            1 for r in self.results if official(r.test) and r.outcome == TestOutcome.FAILED
+        )
+        other = sum(official(r.test) for r in self.results) - passed - failed
         return passed, failed, other
 
     def serialize(self, output_path: Path):
         passed, failed, other = self._counts()
         lines = [
-            f"# {self.project_name} — SHACL 1.2 Rules conformance report",
+            f"# {self.project_name} — SPARQL 1.2 RL conformance report (11 December 2026, f8f2489a)",
             "",
-            f"**Version:** {self.project_version}  ",
+            f"Python implementation · {self.project_name} {self.project_version}",
+            "",
+            f"[Specification]({UPSTREAM}/sparql12-rl) and [test suite]({UPSTREAM}/shacl12-test-suite/tests/sparql-rl) at `{REVISION}`",
+            "",
             f"**Generated:** {datetime.now(timezone.utc).date().isoformat()}",
             "",
-            "| Result | Count |",
+            "| Official results | Count |",
             "| --- | --- |",
             f"| ✅ Passed | {passed} |",
             f"| ❌ Failed | {failed} |",
             f"| ⚠️ Other | {other} |",
-            f"| **Total** | **{len(self.results)}** |",
+            f"| **Total** | **{sum(official(r.test) for r in self.results)}** |",
             "",
         ]
         by_type = {}
@@ -795,20 +472,33 @@ class MarkdownReportGenerator:
             by_type.setdefault(r.test.test_type, []).append(r)
         for cat_name, types in CATEGORY_ORDER:
             cat_results = [r for tt in types for r in by_type.get(tt, [])]
+            if types == [TestType.EVAL]:
+                section = {
+                    "Evaluation": "eval",
+                    "Illustrative uses": "eval2",
+                    "Specification examples": "examples",
+                }[cat_name]
+                cat_results = [r for r in cat_results if f"/{section}/" in str(r.test.uri)]
             if not cat_results:
                 continue
-            lines.append(f"## {cat_name}")
+            lines.append(
+                f"## {cat_name} ({sum(r.outcome==TestOutcome.PASSED for r in cat_results)}/{len(cat_results)})"
+            )
             lines.append("")
             lines.append("| Test | Outcome | Message |")
             lines.append("| --- | --- | --- |")
             for r in cat_results:
                 badge = OUTCOME_BADGE.get(r.outcome, "?")
                 msg = (r.message or "").replace("|", "\\|").replace("\n", " ")
-                lines.append(f"| `{r.test.name}` | {badge} {r.outcome.value} | {msg} |")
+                lines.append(
+                    f"| [`{r.test.name}`]({r.test.uri}) | {badge} {r.outcome.value} | {msg} |"
+                )
             lines.append("")
             if self.runner is not None:
                 for r in cat_results:
                     snippets = collect_source_snippets(self.runner, r.test)
+                    if r.inferred is not None:
+                        snippets.append(("inferred (actual)", r.inferred))
                     if not snippets:
                         continue
                     lines.append(f"<details><summary><code>{r.test.name}</code> source</summary>")
@@ -823,7 +513,9 @@ class MarkdownReportGenerator:
                     lines.append("</details>")
                     lines.append("")
         with open(output_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
+            f.write(
+                "\n".join(line.rstrip() for line in "\n".join(lines).splitlines()).rstrip() + "\n"
+            )
 
 
 # Preset scenarios seeded into the in-report playground. Each teaches one SRL
@@ -940,6 +632,30 @@ PLAYGROUND_PRESETS = [
             "ex:Carol ex:type ex:Person .   # no children recorded\n"
             "ex:Dave ex:type ex:Person .    # no children recorded"
         ),
+    },
+    {
+        "id": "grouping",
+        "label": "Grouping",
+        "blurb": "Total prices by customer.",
+        "rules": "PREFIX : <http://example/>\nRULE { ?who :total ?total } WHERE {\n  GROUP BY ?who { ?who :price ?p } [ ?total := SUM(?p) ]\n}",
+        "data": "PREFIX : <http://example/>\n:amy :price 4, 5 . :bob :price 7 .",
+        "goal": "{ ?who :total ?total }",
+    },
+    {
+        "id": "ground",
+        "label": "Grounded rules",
+        "blurb": "Compare input with DATA.",
+        "rules": "PREFIX : <http://example/>\nDATA { :bob :price 7 }\nRULE { ?who :original true } WHERE GROUND { ?who :price ?p }\nRULE { ?who :added true } WHERE { ?who :price ?p NOT GROUND { ?who :price ?p } }",
+        "data": "PREFIX : <http://example/>\n:amy :price 5 .",
+        "goal": "{ ?who :added true }",
+    },
+    {
+        "id": "query",
+        "label": "Query",
+        "blurb": "Find the inferred ancestors.",
+        "rules": "PREFIX : <http://example/>\nRULE :grandparent { ?a :ancestor ?c } WHERE { ?a :parent/:parent ?c }",
+        "data": "PREFIX : <http://example/>\n:amy :parent :bob . :bob :parent :cat .",
+        "goal": "{ :amy :ancestor ?who }",
     },
     {
         "id": "targeting",
@@ -1700,7 +1416,7 @@ class HtmlReportGenerator:
                 f'<div class="rowhead">{head}</div></div>'
             )
 
-        panel = ['<div class="panel">']
+        panel = [f'<div class="panel"><code>{_html.escape(str(r.test.uri))}</code>']
         for label, text, kind in snippets:
             panel.append(
                 f'<div class="snip snip-{kind}">'
@@ -1713,15 +1429,13 @@ class HtmlReportGenerator:
             f'<summary class="rowhead">{head}</summary>{"".join(panel)}</details>'
         )
 
-    # Pinned engine version: the browser loads this exact release from esm.sh,
-    # which bundles its chevrotain + n3 deps for a no-build ES module import.
-    _ENGINE_PKG = "srl-engine@0.1.0"
+    _ENGINE_PKG = "srl-engine@0.2.0-rc.1"
 
     def _playground_html(self) -> str:
         """The in-report SRL playground section (rendered before the toolbar).
 
         All rule evaluation happens client-side in the visitor's browser via the
-        srl-engine ES module; the report itself ships no engine code and stays a
+        srl-engine ES module. The report embeds the local build and stays a
         static file. If the module fails to load, the section degrades to an
         explicit error state and the rest of the report is unaffected.
         """
@@ -1749,7 +1463,7 @@ class HtmlReportGenerator:
             'aria-live="polite">'
             '<span class="spin" aria-hidden="true"></span>'
             '<span class="dot" aria-hidden="true"></span>'
-            f'<span class="lbl-loading">Loading engine …</span>'
+            '<span class="lbl-loading">Loading engine …</span>'
             '<span class="lbl-ready">Engine ready</span>'
             '<span class="lbl-error">Engine unavailable</span>'
             "</span></div>"
@@ -1758,14 +1472,17 @@ class HtmlReportGenerator:
             '<div class="pg-presets" role="tablist" aria-label="Preset scenarios">'
             f'{"".join(preset_buttons)}</div>'
             '<label class="pg-ext-toggle" title="Enable the opt-in FOR-IN rule-to-shape '
-            'targeting extension (not part of the W3C SRL spec)">'
+            'targeting extension (outside the W3C SPARQL-RL specification)">'
             '<input type="checkbox" id="pg-ext"><span class="track" aria-hidden="true"></span>'
-            "<span>Enable <b>extensions</b></span></label></div>"
+            "<span>Enable <b>extensions</b></span></label>"
+            '<label class="pg-ext-toggle" title="Deprecated syntax for one release cycle">'
+            '<input type="checkbox" id="pg-legacy"><span class="track" aria-hidden="true"></span>'
+            "<span>Legacy syntax</span></label></div>"
             # Editors
             '<div class="pg-grid">'
             '<div class="ed"><div class="ed-top">'
             '<label class="ed-label" for="pg-rules">Rules (SRL)</label>'
-            '<span class="ed-hint">grammar-validated live</span></div>'
+            '<span class="ed-hint">validated on run</span></div>'
             '<div class="ed-box" id="pg-rules-box"><pre class="ed-gutter" id="pg-rules-gutter" '
             'aria-hidden="true">1</pre>'
             '<textarea class="ed-ta" id="pg-rules" spellcheck="false" autocomplete="off" '
@@ -1787,6 +1504,9 @@ class HtmlReportGenerator:
             '<textarea class="ed-ta" id="pg-shapes" spellcheck="false" autocomplete="off" '
             'autocapitalize="off" wrap="off" aria-label="SHACL shapes in Turtle"></textarea>'
             "</div></div></div>"
+            '<div class="ed"><div class="ed-top"><label class="ed-label" for="pg-goal">Query goal</label>'
+            '<span class="ed-hint">Optional · evaluated over the combined graph</span></div>'
+            '<textarea class="ed-ta" style="height:4.5rem;width:100%;padding:0.8rem;position:static" id="pg-goal" spellcheck="false" placeholder="{ ?s ?p ?o }"></textarea></div>'
             # Run bar
             '<div class="pg-run">'
             '<button class="pg-btn" id="pg-run" type="button">'
@@ -1802,7 +1522,7 @@ class HtmlReportGenerator:
             # Extension note (shown when extensions on)
             '<p class="pg-note" id="pg-note" hidden>Extensions on — the '
             "<code>FOR … IN</code> rule-to-shape targeting clause is an opt-in feature of "
-            "this implementation and is <b>not part of the W3C SHACL 1.2 Rules specification</b>."
+            "this implementation and is <b>not part of the W3C SPARQL 1.2 RL specification</b>."
             "</p>"
             # Engine load failure
             '<div class="pg-fail" id="pg-fail" hidden></div>'
@@ -1810,7 +1530,7 @@ class HtmlReportGenerator:
             '<div class="pg-out" id="pg-out" hidden>'
             '<div class="pg-stats" id="pg-stats"></div>'
             '<ul class="pg-diag" id="pg-diag"></ul>'
-            '<div id="pg-result"></div>'
+            '<div id="pg-result"></div><pre id="pg-bindings" style="white-space:pre-wrap" aria-live="polite"></pre>'
             "</div>"
             # Credit: the browser-side engine is a separate JS library.
             f"{self._playground_credit()}"
@@ -1829,7 +1549,7 @@ class HtmlReportGenerator:
             f'<a href="{npm_url}" target="_blank" rel="noopener noreferrer">'
             f"<code>{_html.escape(pkg_name)}</code></a>{_html.escape(ver_txt)} — an "
             "independent JavaScript SRL parser and engine, distinct from the Python "
-            "implementation this report tests. It is loaded on demand from a public CDN.</p>"
+            "implementation this report tests. This local prerelease is bundled for offline use.</p>"
         )
 
     _PG_JS = """
@@ -1845,6 +1565,9 @@ class HtmlReportGenerator:
         rules: document.getElementById('pg-rules'),
         data: document.getElementById('pg-data'),
         shapes: document.getElementById('pg-shapes'),
+        legacy: document.getElementById('pg-legacy'),
+        goal: document.getElementById('pg-goal'),
+        bindings: document.getElementById('pg-bindings'),
         ext: document.getElementById('pg-ext'),
         note: document.getElementById('pg-note'),
         run: document.getElementById('pg-run'),
@@ -1902,6 +1625,8 @@ class HtmlReportGenerator:
         els.data.value = p.data || '';
         els.shapes.value = p.shapes || '';
         els.ext.checked = !!p.extension;
+        els.legacy.checked = false;
+        els.goal.value = p.goal || '';
         syncExt();
         presetBtns.forEach(function (b) {
           b.setAttribute('aria-pressed', b.getAttribute('data-preset') === id ? 'true' : 'false');
@@ -1933,6 +1658,8 @@ class HtmlReportGenerator:
             els.data.value = st.d || '';
             els.shapes.value = st.s || '';
             els.ext.checked = !!st.x;
+            els.legacy.checked = !!st.l;
+            els.goal.value = st.g || '';
             syncExt();
             presetBtns.forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
             [els.rules, els.data, els.shapes].forEach(function (ta) {
@@ -1947,6 +1674,8 @@ class HtmlReportGenerator:
         var st = { r: els.rules.value, d: els.data.value };
         if (els.shapes.value) st.s = els.shapes.value;
         if (els.ext.checked) st.x = 1;
+        if (els.legacy.checked) st.l = 1;
+        if (els.goal.value) st.g = els.goal.value;
         var hash = '#' + b64e(JSON.stringify(st));
         try { history.replaceState(null, '', location.pathname + location.search + hash); }
         catch (e) { location.hash = hash; }
@@ -2057,13 +1786,14 @@ class HtmlReportGenerator:
       }
 
       function doRun() {
-        var opts = {};
+        var opts = { legacy: els.legacy.checked };
+        els.bindings.textContent = '';
         var ext = els.ext.checked;
         if (ext) { opts.extensions = true; opts.shapesGraph = els.shapes.value; }
         els.out.hidden = false;
         els.result.innerHTML = '';
         try {
-          var report = engine.validateSRL(els.rules.value, ext ? { extensions: true } : undefined);
+          var report = engine.validateSRL(els.rules.value, opts);
           var errCount = renderDiagnostics(report.messages);
 
           if (!report.isValid) {
@@ -2076,7 +1806,7 @@ class HtmlReportGenerator:
             return;
           }
 
-          var ruleSet = engine.buildAST(els.rules.value, ext ? { extensions: true } : undefined);
+          var ruleSet = engine.buildAST(els.rules.value, opts);
           var result = engine.executeRules(ruleSet, els.data.value, opts);
 
           // Display-only: seed well-known prefixes the user may not have declared,
@@ -2107,6 +1837,11 @@ class HtmlReportGenerator:
             });
           }
 
+          if (result.errors && result.errors.length) {
+            els.stats.textContent = 'Evaluation failed';
+            els.result.textContent = 'Resolve the errors above before running again.';
+            return;
+          }
           var ms = (typeof result.executionTime === 'number')
             ? (result.executionTime < 1 ? '<1' : Math.round(result.executionTime)) : '?';
           els.stats.innerHTML =
@@ -2116,6 +1851,15 @@ class HtmlReportGenerator:
             stat(ms + ' ms', 'engine time');
 
           renderResult(result, displayPrefixes);
+          if (!result.errors.length && els.goal.value.trim()) {
+            var rows = engine.queryResult(ruleSet, result, els.goal.value.trim());
+            var lines = rows.map(function (row) {
+              return Object.keys(row).map(function (key) {
+                return '?' + key + ' = ' + engine.termToString(row[key]);
+              }).join('   ') || '{}';
+            });
+            els.bindings.textContent = 'Query results (' + rows.length + ')\\n' + lines.join('\\n');
+          }
         } catch (e) {
           els.stats.innerHTML = '';
           var li = document.createElement('li');
@@ -2136,9 +1880,9 @@ class HtmlReportGenerator:
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); }
       });
 
-      /* --- boot: restore shared state, then load the engine from a CDN --- */
+      /* --- boot: restore shared state, then load the bundled engine --- */
       readHash();
-      var url = 'https://esm.sh/' + pkg;
+      var url = 'data:text/javascript;base64,__ENGINE_B64__';
       import(/* @vite-ignore */ url).then(function (mod) {
         engine = mod;
         els.engine.setAttribute('data-state', 'ready');
@@ -2147,7 +1891,7 @@ class HtmlReportGenerator:
         els.run.disabled = true;
         els.fail.hidden = false;
         els.fail.innerHTML =
-          'The SRL engine could not be loaded from the CDN, so the playground is ' +
+          'The SRL engine could not be loaded, so the playground is ' +
           'inactive. The conformance results below are unaffected. ' +
           '<br><code>' + esc((err && err.message) || String(err)) + '</code>';
       });
@@ -2155,9 +1899,13 @@ class HtmlReportGenerator:
     """
 
     def serialize(self, output_path: Path) -> None:
-        passed = sum(1 for r in self.results if r.outcome == TestOutcome.PASSED)
-        failed = sum(1 for r in self.results if r.outcome == TestOutcome.FAILED)
-        total = len(self.results)
+        passed = sum(
+            1 for r in self.results if official(r.test) and r.outcome == TestOutcome.PASSED
+        )
+        failed = sum(
+            1 for r in self.results if official(r.test) and r.outcome == TestOutcome.FAILED
+        )
+        total = sum(official(r.test) for r in self.results)
         other = total - passed - failed
         pct = (100.0 * passed / total) if total else 0.0
         pct_str = (f"{pct:.1f}".rstrip("0").rstrip(".")) if total else "0"
@@ -2197,8 +1945,10 @@ class HtmlReportGenerator:
             f'<style>{self._CSS}{self._PG_CSS}</style></head><body><div class="wrap">',
             '<header class="top"><div class="brand">',
             f"<h1>{_html.escape(self.project_name)} "
-            '<span class="tag">SHACL 1.2 Rules</span></h1>',
-            '<p class="sub">Shape Rule Language conformance report</p></div>',
+            '<span class="tag">SPARQL 1.2 RL · 11 December 2026 · f8f2489a</span></h1>',
+            f'<p class="sub">Conformance report · <a href="{UPSTREAM}/sparql12-rl">Draft</a> · '
+            f'<a href="{UPSTREAM}/shacl12-test-suite/tests/sparql-rl">Test suite</a> · '
+            f'<code style="overflow-wrap:anywhere">{REVISION}</code></p></div>',
             '<div class="top-right"><dl class="meta">'
             f"<div><dt>Version</dt><dd>{ver}</dd></div>"
             f"<div><dt>Generated</dt><dd>{gen}</dd></div></dl>"
@@ -2207,12 +1957,12 @@ class HtmlReportGenerator:
             # Hero: pass-rate + proportional bar + filterable legend.
             '<section class="hero"><div class="hero-rate">'
             f'<div class="rate{rate_cls}">{pct_str}%</div>'
-            f'<div class="rate-sub">{passed} / {total} tests passed{fail_note}</div></div>'
+            f'<div class="rate-sub">{passed} / {total} official tests passed{fail_note}</div></div>'
             '<div class="hero-bar">'
             f'<div class="bar" role="img" aria-label="{passed} passed, {failed} failed, '
             f'{other} other of {total}">{"".join(segs)}</div>'
             f'<ul class="legend">{"".join(legend)}</ul></div></section>',
-            # Interactive SRL playground (client-side engine via CDN ES module).
+            # Interactive SRL playground (client-side engine via embedded ES module).
             self._playground_html(),
             # Sticky toolbar: search + outcome filters + expand/collapse.
             '<div class="toolbar"><div class="search">'
@@ -2222,13 +1972,13 @@ class HtmlReportGenerator:
             "</div>"
             '<div class="filters" role="group" aria-label="Filter by outcome">'
             f'<button class="chip" type="button" data-filter="all" aria-pressed="true">'
-            f'All <span class="chip-n">{total}</span></button>'
+            f'All <span class="chip-n">{len(self.results)}</span></button>'
             f'<button class="chip chip-pass" type="button" data-filter="passed" '
-            f'aria-pressed="false">Passed <span class="chip-n">{passed}</span></button>'
+            f'aria-pressed="false">Passed <span class="chip-n">{sum(r.outcome == TestOutcome.PASSED for r in self.results)}</span></button>'
             f'<button class="chip chip-fail" type="button" data-filter="failed" '
-            f'aria-pressed="false">Failed <span class="chip-n">{failed}</span></button>'
+            f'aria-pressed="false">Failed <span class="chip-n">{sum(r.outcome == TestOutcome.FAILED for r in self.results)}</span></button>'
             f'<button class="chip chip-other" type="button" data-filter="other" '
-            f'aria-pressed="false">Other <span class="chip-n">{other}</span></button></div>'
+            f'aria-pressed="false">Other <span class="chip-n">{sum(r.outcome not in (TestOutcome.PASSED,TestOutcome.FAILED) for r in self.results)}</span></button></div>'
             '<div class="bulk">'
             '<button class="txtbtn" type="button" data-bulk="expand">Expand all</button>'
             '<button class="txtbtn" type="button" data-bulk="collapse">Collapse all</button>'
@@ -2242,9 +1992,16 @@ class HtmlReportGenerator:
 
         for cat_name, types in CATEGORY_ORDER:
             cat_results = [r for tt in types for r in by_type.get(tt, [])]
+            if types == [TestType.EVAL]:
+                section = {
+                    "Evaluation": "eval",
+                    "Illustrative uses": "eval2",
+                    "Specification examples": "examples",
+                }[cat_name]
+                cat_results = [r for r in cat_results if f"/{section}/" in str(r.test.uri)]
             if not cat_results:
                 continue
-            is_ext = types == [TestType.TARGETING_EVAL]
+            is_ext = not official(cat_results[0].test)
             n = len(cat_results)
             p = sum(1 for r in cat_results if r.outcome == TestOutcome.PASSED)
             not_passed = n - p
@@ -2262,7 +2019,7 @@ class HtmlReportGenerator:
             if is_ext:
                 parts.append(
                     '<p class="note">Opt-in extension &mdash; not part of the '
-                    "W3C SHACL 1.2 specification.</p>"
+                    "W3C SPARQL 1.2 RL specification.</p>"
                 )
             parts.append('<div class="tbl">')
             for r in cat_results:
@@ -2276,20 +2033,26 @@ class HtmlReportGenerator:
             f"&middot; {gen}</footer>"
         )
         parts.append(f"<script>{self._JS}</script>")
-        parts.append(f'<script type="module">{self._PG_JS}</script>')
+        bundle = Path(__file__).with_name("browser") / (self._ENGINE_PKG + ".mjs")
+        script = self._PG_JS.replace(
+            "__ENGINE_B64__", base64.b64encode(bundle.read_bytes()).decode("ascii")
+        )
+        parts.append(f'<script type="module">{script}</script>')
         parts.append("</div></body></html>")
 
         with open(output_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(parts))
+            f.write(
+                "\n".join(line.rstrip() for line in "\n".join(parts).splitlines()).rstrip() + "\n"
+            )
 
 
 def find_manifest(test_suite_path: Path) -> Optional[Path]:
     """Find the main manifest file in the test suite."""
     # Try different possible locations
     possible_paths = [
-        test_suite_path / "tests" / "rules" / "manifest-rules.ttl",
-        test_suite_path / "manifest-rules.ttl",
-        test_suite_path / "rules" / "manifest-rules.ttl",
+        test_suite_path / "tests" / "sparql-rl" / "manifest-sparql-rl.ttl",
+        test_suite_path / "manifest-sparql-rl.ttl",
+        test_suite_path / "sparql-rl" / "manifest-sparql-rl.ttl",
     ]
 
     for path in possible_paths:
@@ -2303,25 +2066,18 @@ def collect_tests(test_suite_path: Path, include_extensions: bool) -> List[TestE
     """Parse the official manifest and, optionally, the FOR-IN extension manifest."""
     manifest_path = find_manifest(test_suite_path)
     if not manifest_path:
-        raise FileNotFoundError(f"Could not find manifest-rules.ttl in {test_suite_path}")
+        raise FileNotFoundError(f"Could not find manifest-sparql-rl.ttl in {test_suite_path}")
     tests = TestManifestParser(manifest_path).parse()
 
     if include_extensions:
         ext_manifest = test_suite_path / "tests" / "rules-extensions" / "manifest.ttl"
-        if ext_manifest.exists():
-            tests.extend(TestManifestParser(ext_manifest).parse())
-        else:
-            print(
-                f"Warning: --include-extensions set but {ext_manifest} not found; "
-                "running spec tests only",
-                file=sys.stderr,
-            )
+        tests.extend(TestManifestParser(ext_manifest).parse())
     return tests
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run SHACL Rules tests and generate EARL implementation report",
+        description="Run SPARQL-RL tests and generate EARL implementation report",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -2342,7 +2098,7 @@ Examples:
     parser.add_argument(
         "--test-suite-path",
         type=Path,
-        default=Path("shacl12-test-suite"),
+        default=Path(__file__).parent / "shacl12-test-suite",
         help="Path to the SHACL 1.2 test suite directory",
     )
 
@@ -2388,6 +2144,11 @@ Examples:
         help="Developer name for the EARL report",
     )
 
+    parser.add_argument(
+        "--include-legacy",
+        action="store_true",
+        help="Include separate legacy compatibility smoke test",
+    )
     args = parser.parse_args()
 
     # Parse manifest(s)
@@ -2405,6 +2166,20 @@ Examples:
         print(f"Using manifest: {manifest_path}")
         print(f"Found {len(tests)} tests")
 
+    if args.test_suite_path.resolve() == Path(__file__).with_name("shacl12-test-suite").resolve():
+        iris = [t.uri for t in tests if official(t)]
+        if len(iris) != 394 or len(set(iris)) != 394:
+            parser.error("Expected exactly 394 unique official test IRIs")
+    if args.include_legacy:
+        source = Path(__file__).resolve().parents[1] / "examples/legacy/previous.srl"
+        tests.append(
+            TestEntry(
+                URIRef("urn:py-srl:legacy"),
+                "previous-syntax",
+                TestType.LEGACY,
+                URIRef(source.as_uri()),
+            )
+        )
     # Filter tests by type if specified
     if args.test_type != "all":
         type_filter_map = {
@@ -2449,7 +2224,8 @@ Examples:
             print(f"  [{i}/{len(tests)}] {test.name}...", end=" ", flush=True)
 
         result = test_runner.run_test(test)
-        report.add_result(result)
+        if official(test):
+            report.add_result(result)
         all_results.append(result)
 
         if result.outcome == TestOutcome.PASSED:
@@ -2480,13 +2256,20 @@ Examples:
 
     # Print summary
     print("\nTest Results Summary:")
+    for label, group in [
+        ("Official", [r for r in all_results if official(r.test)]),
+        ("Targeting", [r for r in all_results if r.test.test_type == TestType.TARGETING_EVAL]),
+        ("Legacy", [r for r in all_results if r.test.test_type == TestType.LEGACY]),
+    ]:
+        if group:
+            print(f"  {label} {sum(r.outcome==TestOutcome.PASSED for r in group)}/{len(group)}")
     print(f"  Passed:    {passed}")
     print(f"  Failed:    {failed}")
     print(f"  Untested:  {cant_tell}")
     print(f"  Total:     {len(tests)}")
 
     # Exit with error code if any tests failed
-    if failed > 0:
+    if failed or cant_tell:
         sys.exit(1)
 
 

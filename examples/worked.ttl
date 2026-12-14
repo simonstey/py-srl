@@ -1,0 +1,12 @@
+PREFIX : <http://example/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+
+:frontend rdf:type :Component ;
+          :dependsOn :app .
+:app      rdf:type :Component ;
+          :dependsOn :db ;
+          :dependsOn :logger .
+:db       rdf:type :Component ;
+          :hasVulnerability :vuln1 .
+:logger   rdf:type :Component .
+:vuln1    :severity 9.1 .

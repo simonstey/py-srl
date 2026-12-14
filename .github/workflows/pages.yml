@@ -1,9 +1,6 @@
 name: GitHub Pages
 
-# Publishes the SHACL 1.2 Rules conformance report — including the interactive
-# in-browser SRL playground — to GitHub Pages. The report is a single
-# self-contained HTML file; the playground loads the srl-engine JS library from
-# a CDN at runtime, so no build step or bundling is needed here.
+# Publish the checked offline report and its companion artifacts.
 
 on:
   push:
@@ -32,26 +29,20 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
-      - name: Install project + dev deps
-        run: uv sync --extra dev
-
-      - name: Generate conformance report + playground into _site
-        working-directory: tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: uv sync --locked --extra dev
+      - run: uv run python scripts/check_browser.py tests/browser/srl-engine@0.2.0-rc.1.mjs
+      - name: Require full conformance before deployment
         run: |
-          uv run python run_shacl_rules_tests.py \
-            -o report.ttl \
-            --test-suite-path shacl12-test-suite \
-            --include-extensions || true
-          mkdir -p ../_site
-          # The report HTML (with the embedded playground) is the site landing page.
-          cp report.html ../_site/index.html
-          # Ship the machine-readable + Markdown reports alongside it.
-          cp report.ttl ../_site/report.ttl
-          cp report.md ../_site/report.md
-          # Skip Jekyll processing (the report is already final HTML).
-          touch ../_site/.nojekyll
+          uv run python tests/run_shacl_rules_tests.py -o report.ttl --include-extensions --include-legacy
+          mkdir -p _site
+          cp report.html _site/index.html
+          cp report.ttl report.md _site/
+          touch _site/.nojekyll
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

@@ -1,16 +1,9 @@
-"""
-SHACL Rules RDF vocabulary (SRL/RDF concrete syntax).
-
-Namespace: http://www.w3.org/ns/shacl-rules#  (prefix ``srl:``)
-Function terms use:  http://www.w3.org/ns/sparql#  (prefix ``sparql:``)
-
-Term set follows rules-rdf-syntax/rdf-syntax-vocab.ttl and the all-features
-example in the spec's #rdf-rules-syntax section.
-"""
+"""Project RDF rule encoding, including the historical SHACL Rules vocabulary."""
 
 from rdflib import Namespace
 
 # Namespaces
+SRLX = Namespace("https://simonstey.github.io/py-srl/ns/extensions#")
 SRL = Namespace("http://www.w3.org/ns/shacl-rules#")
 SPARQL = Namespace("http://www.w3.org/ns/sparql#")
 SH = Namespace("http://www.w3.org/ns/shacl#")

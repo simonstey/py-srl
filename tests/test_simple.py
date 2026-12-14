@@ -3,6 +3,7 @@ Simple test to verify basic rule evaluation.
 """
 
 import logging
+
 from rdflib import Graph, Namespace
 
 from srl.engine import RuleEngine
@@ -10,6 +11,7 @@ from srl.parser import SRLParser
 
 logger = logging.getLogger(__name__)
 EX = Namespace("http://example.org/")
+
 
 def test_simple_rule_evaluation():
     """Test a very basic rule evaluation."""
@@ -28,12 +30,12 @@ def test_simple_rule_evaluation():
     data = Graph()
     data.bind("ex", EX)
     data.add((EX.A, EX.source, EX.B))
-    
+
     logger.info("Evaluating rules...")
     engine = RuleEngine(rule_set)
     result = engine.evaluate(data, inplace=False)
 
     logger.info(f"Result has {len(result)} triple(s)")
-    
+
     assert (EX.A, EX.derived, EX.B) in result
     logger.info("Simple rule evaluation passed.")

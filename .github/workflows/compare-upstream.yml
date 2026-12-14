@@ -1,0 +1,35 @@
+name: Review upstream SPARQL-RL changes
+
+on:
+  schedule:
+    - cron: "20 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: w3c/data-shapes
+          ref: gh-pages
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Compare the draft, grammar, changelog and test suite
+        shell: bash
+        run: |
+          set -o pipefail
+          git -C upstream rev-parse HEAD | tee comparison.txt
+          python scripts/sync_w3c.py upstream --compare HEAD | tee -a comparison.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-comparison
+          path: comparison.txt

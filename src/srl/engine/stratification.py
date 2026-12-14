@@ -1,29 +1,13 @@
-"""
-Dependency graph and stratification for SHACL 1.2 Rules.
+"""SPARQL 1.2 RL §§4.3–4.4. Dependency graph and stratification."""
 
-Implements spec sections #rule-dependency, #dependency-graph,
-#dependency-graph-construction-algorithm, #stratification,
-#stratification-condition, and #stratification-algorithm.
-
-The dependency graph has one vertex per rule and edges labeled "open" or
-"closed". A dependency of R1 on R2 is *closed* if:
-  (a) a triple pattern inside a negation element of R1 matches R2's head; or
-  (b) R1 depends on R2 and R1 has an assignment element; or
-  (c) R1 depends on R2 and R1's head contains a blank node.
-Otherwise it is *open*.
-
-Stratification partitions the rules into layers; each layer is a pair
-(once, general) where run-once rules (assignment element or blank node in the
-head) are evaluated once and general rules to fixpoint. The stratification
-condition forbids any recursive dependency involving a closed dependency.
-"""
-
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 from rdflib import Graph, URIRef
 from rdflib.namespace import RDF, RDFS
 
+from ..ast import GroupElement, PropertyPath, RDFTerm
 from ..ast.nodes import (
     IRI,
     BlankNode,
@@ -39,6 +23,7 @@ from ..ast.nodes import (
     TripleTerm,
     Variable,
 )
+from ..shapes.model import NodeShape
 
 OPEN = "open"
 CLOSED = "closed"
@@ -71,7 +56,7 @@ class StratificationLayer:
 # ---------------------------------------------------------------------------
 
 
-def _path_predicate_iris(path) -> Set[str]:
+def _path_predicate_iris(path: PropertyPath) -> Set[str]:
     """IRIs that a property path could traverse (for matching purposes)."""
     if isinstance(path, IRI):
         return {path.value}
@@ -85,64 +70,81 @@ def _path_predicate_iris(path) -> Set[str]:
     return set()
 
 
-def _terms_can_match(pat_term, tmpl_term) -> bool:
-    """
-    A template term can possibly generate a pattern term if either is a
-    variable, or both are the same RDF term (RDF term equality).
-    """
-    if isinstance(pat_term, Variable) or isinstance(tmpl_term, Variable):
-        return True
-    # Property path in the pattern predicate position: compare via its IRIs.
-    if isinstance(pat_term, (InversePath, PathSequence)):
-        iris = _path_predicate_iris(pat_term)
-        if isinstance(tmpl_term, IRI):
-            return tmpl_term.value in iris
-        return True  # variable/other template predicate could match
-    if isinstance(pat_term, TripleTerm) and isinstance(tmpl_term, TripleTerm):
-        return (
-            _terms_can_match(pat_term.subject, tmpl_term.subject)
-            and _terms_can_match(pat_term.predicate, tmpl_term.predicate)
-            and _terms_can_match(pat_term.object, tmpl_term.object)
-        )
-    if isinstance(pat_term, TripleTerm) != isinstance(tmpl_term, TripleTerm):
-        return False
-    return pat_term == tmpl_term
+def _expand(pattern: TriplePattern) -> Iterator[TriplePattern]:
+    counter = 0
+
+    def walk(
+        left: RDFTerm, path: PropertyPath | Variable, right: RDFTerm
+    ) -> Iterator[TriplePattern]:
+        nonlocal counter
+        if isinstance(path, InversePath):
+            yield from walk(right, path.path, left)
+        elif isinstance(path, PathSequence):
+            for i, part in enumerate(path.elements):
+                counter += 1
+                end = right if i == len(path.elements) - 1 else Variable(f"/path/{counter}")
+                yield from walk(left, part, end)
+                left = end
+        else:
+            yield TriplePattern(left, path, right)
+
+    yield from walk(pattern.subject, pattern.predicate, pattern.object)
 
 
-def _pattern_positions(pattern: TriplePattern):
-    return (pattern.subject, pattern.predicate, pattern.object)
-
-
-def _template_positions(template: TripleTemplate):
-    return (template.subject, template.predicate, template.object)
+# Scope 0 is the pattern, scope 1 the head. An occurs check rules out
+# equations such as ?x = <<( :s :p ?x )>> even across chains of bindings.
+type Scoped = tuple[int, RDFTerm]
 
 
 def possibly_matches(pattern: TriplePattern, template: TripleTemplate) -> bool:
-    """
-    True if the triple template could possibly generate a triple matching the
-    triple pattern. All three positions must be compatible, and if any pair of
-    template positions are the same variable, the corresponding pattern
-    positions must be equal (the repeated-variable constraint).
-    """
-    p_pos = _pattern_positions(pattern)
-    t_pos = _template_positions(template)
+    if isinstance(pattern.predicate, (InversePath, PathSequence)):
+        return any(possibly_matches(p, template) for p in _expand(pattern))
+    bindings: dict[Scoped, Scoped] = {}
 
-    for pp, tp in zip(p_pos, t_pos):
-        if not _terms_can_match(pp, tp):
-            return False
+    def deref(value: Scoped) -> Scoped:
+        while value in bindings:
+            value = bindings[value]
+        return value
 
-    # Repeated-variable constraint on the template side: if two template
-    # positions carry the same variable, the corresponding pattern positions
-    # must be the same RDF term (or share a variable).
-    for i in range(3):
-        for j in range(i + 1, 3):
-            if isinstance(t_pos[i], Variable) and t_pos[i] == t_pos[j]:
-                a, b = p_pos[i], p_pos[j]
-                if isinstance(a, Variable) or isinstance(b, Variable):
-                    continue
-                if a != b:
-                    return False
-    return True
+    def occurs(key: Scoped, value: Scoped) -> bool:
+        side, term = deref(value)
+        if isinstance(term, TripleTerm):
+            return any(occurs(key, (side, t)) for t in (term.subject, term.predicate, term.object))
+        return key == (side, term)
+
+    def variable(key: Scoped) -> bool:
+        return isinstance(key[1], Variable) or (key[0] == 0 and isinstance(key[1], BlankNode))
+
+    def unify(a: Scoped, b: Scoped) -> bool:
+        a, b = deref(a), deref(b)
+        if a == b:
+            return True
+        if variable(a) or variable(b):
+            if not variable(a):
+                a, b = b, a
+            if occurs(a, b):
+                return False
+            bindings[a] = b
+            return True
+        x, y = a[1], b[1]
+        if isinstance(x, TripleTerm) and isinstance(y, TripleTerm):
+            return all(
+                unify((a[0], l), (b[0], r))
+                for l, r in zip(
+                    (x.subject, x.predicate, x.object), (y.subject, y.predicate, y.object)
+                )
+            )
+        if isinstance(x, Literal) and isinstance(y, Literal):
+            from .solutions import SolutionMapping, substitute_term
+
+            return substitute_term(x, SolutionMapping()) == substitute_term(y, SolutionMapping())
+        return x == y
+
+    return (
+        unify((0, pattern.subject), (1, template.subject))
+        and unify((0, pattern.predicate), (1, template.predicate))
+        and unify((0, pattern.object), (1, template.object))
+    )
 
 
 def pattern_depends_on_rule(pattern: TriplePattern, rule: Rule) -> bool:
@@ -155,7 +157,7 @@ def pattern_depends_on_rule(pattern: TriplePattern, rule: Rule) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def shape_referenced_predicates(shape) -> Set[str]:
+def shape_referenced_predicates(shape: NodeShape) -> Set[str]:
     """Predicate IRIs a shape reads when selecting/validating its focus nodes.
 
     Covers the shape's targets (``targetClass``/``class`` read ``rdf:type``;
@@ -222,18 +224,19 @@ def _merge_label(old: str, new: str) -> str:
 
 def _body_pattern_dependencies(rule: Rule) -> List[Tuple[TriplePattern, str]]:
     """
-    Classify each body triple pattern of a rule as requiring an "open" or
-    "closed" dependency: patterns inside a negation element are "closed",
-    plain triple-pattern elements are "open".
+    Ignore grounded reads and mark negation and group dependencies closed.
+    The caller promotes all edges of run-once rules to closed.
     """
     deps: List[Tuple[TriplePattern, str]] = []
+    if rule.evalground:
+        return deps
     for element in rule.body.elements:
-        if isinstance(element, NegationElement):
-            for pat in element.body_patterns:
-                if isinstance(pat, TriplePattern):
-                    deps.append((pat, CLOSED))
-        elif isinstance(element, TriplePattern):
+        if isinstance(element, TriplePattern):
             deps.append((element, OPEN))
+        elif isinstance(element, NegationElement) and not element.evalground:
+            deps.extend((p, CLOSED) for p in element.body_patterns if isinstance(p, TriplePattern))
+        elif isinstance(element, GroupElement):
+            deps.extend((p, CLOSED) for p in element.pattern if isinstance(p, TriplePattern))
     return deps
 
 
@@ -307,7 +310,7 @@ def build_dependency_graph(rules: List[Rule]) -> Dict[Tuple[int, int], str]:
 
         # A rule with an assignment element, or a blank node in its head,
         # forces every one of its dependencies to be closed.
-        force_closed = r1.has_assignment() or r1.head_has_blank_node()
+        force_closed = r1.is_run_once()
 
         for pattern, dep_label in body_deps:
             label = CLOSED if force_closed else dep_label
@@ -431,41 +434,8 @@ def _build_combined_edges(
     """
     n = len(rules)
     m = len(targeted_rules)
-    edges = build_dependency_graph(rules)
-
-    # (vertex_id, wrapped Rule) for every vertex, plain and targeted.
-    all_vertices: List[Tuple[int, Rule]] = [(i, rules[i]) for i in range(n)]
-    all_vertices += [(n + t, targeted_rules[t].rule) for t in range(m)]
-
-    def _add_body_deps(src_vertex: int, src_rule: Rule) -> None:
-        body_deps = _body_pattern_dependencies(src_rule)
-        force_closed = src_rule.has_assignment() or src_rule.head_has_blank_node()
-        for pattern, dep_label in body_deps:
-            label = CLOSED if force_closed else dep_label
-            for vj, rj in all_vertices:
-                if vj == src_vertex:
-                    continue
-                if pattern_depends_on_rule(pattern, rj):
-                    _add_edge(edges, (src_vertex, vj), label)
-
-    # Targeted rules' bodies may depend on any (plain or targeted) head.
-    for t in range(m):
-        _add_body_deps(n + t, targeted_rules[t].rule)
-
-    # Plain rules' bodies may depend on targeted-rule heads (not covered by the
-    # plain-only build_dependency_graph call above).
-    for i in range(n):
-        r1 = rules[i]
-        body_deps = _body_pattern_dependencies(r1)
-        force_closed = r1.has_assignment() or r1.head_has_blank_node()
-        for pattern, dep_label in body_deps:
-            label = CLOSED if force_closed else dep_label
-            for t in range(m):
-                if pattern_depends_on_rule(pattern, targeted_rules[t].rule):
-                    _add_edge(edges, (i, n + t), label)
-
-    # Gate: a targeted rule depends (closed) on any rule whose head can assert a
-    # predicate its shape reads.
+    all_rules = rules + [t.rule for t in targeted_rules]
+    edges = build_dependency_graph(all_rules)
     if shapes_graph is not None:
         from ..shapes import load_shape
 
@@ -475,7 +445,7 @@ def _build_combined_edges(
             refs = shape_referenced_predicates(shape)
             if not refs:
                 continue
-            for vj, rj in all_vertices:
+            for vj, rj in enumerate(all_rules):
                 if vj == n + t:
                     continue
                 iris, has_var = _head_predicate_iris(rj)
@@ -517,7 +487,7 @@ def stratify(rule_set: RuleSet, shapes_graph: Optional[Graph] = None) -> List[St
     if _has_recursive_closed_dependency(total, edges):
         raise StratificationError(
             "Stratification condition violated: a recursive dependency involves "
-            "a closed dependency (negation, assignment, blank-node head, or a "
+            "a closed dependency (negation, run-once rule, or a "
             "shape-targeting gate in a cycle)."
         )
     stratum = _assign_stratum_numbers(total, edges)

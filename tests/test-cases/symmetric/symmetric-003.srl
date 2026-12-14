@@ -1,8 +1,8 @@
 PREFIX : <http://example.org/>
 
-INVERSE(:parentOf, :childOf)
-INVERSE(:employs, :worksFor)
-INVERSE(:contains, :containedIn)
-
-# Derive childOf from parentOf
-RULE { ?y :childOf ?x } WHERE { ?x :parentOf ?y }
+RULE { ?x :parentOf ?y } WHERE { ?y :childOf ?x }
+RULE { ?x :childOf ?y } WHERE { ?y :parentOf ?x }
+RULE { ?x :employs ?y } WHERE { ?y :worksFor ?x }
+RULE { ?x :worksFor ?y } WHERE { ?y :employs ?x }
+RULE { ?x :contains ?y } WHERE { ?y :containedIn ?x }
+RULE { ?x :containedIn ?y } WHERE { ?y :contains ?x }

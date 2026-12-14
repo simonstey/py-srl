@@ -1,91 +1,94 @@
-"""
-Import resolution for SHACL 1.2 Rules (spec section #process-imports).
+"""Cycle-safe IMPORTS processing with explicit retrieval policy."""
 
-Produces a *resolved rule set* from a rule set by recursively reading every
-rule set named in its imports and merging their rules and data blocks, tracking
-visited URLs to avoid cycles.
-"""
-
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, List, Optional, Set
-from urllib.parse import urlparse
-from urllib.request import url2pathname, urlopen
+from urllib.parse import urljoin, urlsplit
+from urllib.request import urlopen
 
-from ..ast.nodes import IRI, Prologue, RuleSet
+from ..ast import RuleSet
+from ..parser import SRLParser
 
 
-def _default_loader(url: str) -> str:
-    """Read the SRL text for an import URL (file path, file:// or http(s)://)."""
-    parsed = urlparse(url)
-    if parsed.scheme in ("http", "https"):
-        with urlopen(url) as resp:  # noqa: S310 - intentional network fetch
-            return resp.read().decode("utf-8")
-    if parsed.scheme == "file":
-        # url2pathname handles platform-specific mapping, incl. Windows drive
-        # letters (file:///C:/... -> C:\...).
-        return Path(url2pathname(parsed.path)).read_text(encoding="utf-8")
-    # Bare path.
-    return Path(url).read_text(encoding="utf-8")
+class ImportResolutionError(Exception):
+    """A required rule document could not be read or parsed."""
+
+
+@dataclass(frozen=True)
+class ImportPolicy:
+    enabled: bool = True
+    allow_network: bool = False
+    timeout: float = 10.0
+    max_bytes: int = 4 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        if self.timeout <= 0 or self.max_bytes <= 0:
+            raise ValueError("Import limits must be positive")
+
+    def load(self, uri: str, loader: Callable[[str], str] | None) -> str:
+        parsed = urlsplit(uri)
+        if not self.enabled:
+            raise ImportResolutionError(f"Imports disabled: {uri}")
+        if loader is not None:
+            return loader(uri)
+        if parsed.scheme == "file" and parsed.netloc.lower() in ("", "localhost"):
+            return Path.from_uri(uri).read_text(encoding="utf-8-sig")
+        if parsed.scheme in ("http", "https") and self.allow_network:
+            with urlopen(uri, timeout=self.timeout) as response:
+                if urlsplit(response.geturl()).scheme not in ("http", "https"):
+                    raise ImportResolutionError("Invalid network redirect")
+                data: bytes = response.read(self.max_bytes + 1)
+                if len(data) > self.max_bytes:
+                    raise ImportResolutionError(f"Import exceeds {self.max_bytes} bytes")
+                return data.decode("utf-8-sig")
+        raise ImportResolutionError(f"Disallowed import {uri}")
 
 
 def resolve_imports(
     rule_set: RuleSet,
     *,
-    base_location: Optional[str] = None,
-    loader: Optional[Callable[[str], str]] = None,
+    base_location: str | None = None,
+    loader: Callable[[str], str] | None = None,
+    policy: ImportPolicy | None = None,
 ) -> RuleSet:
-    """
-    Resolve the imports of ``rule_set`` into a single combined rule set.
+    options = policy or ImportPolicy()
+    root = base_location or rule_set.source
+    if root and (not urlsplit(root).scheme or Path(root).is_absolute()):
+        path = Path(root).resolve()
+        root = path.as_uri() + ("/" if path.is_dir() else "")
+    parser = SRLParser(extensions=rule_set.extensions, legacy=rule_set.legacy)
+    seen = {root}
+    merged = replace(
+        rule_set,
+        prologue=replace(rule_set.prologue, imports=[]),
+        rules=[],
+        targeted_rules=[],
+        data_blocks=[],
+        declarations=[],
+        source=root,
+    )
 
-    Args:
-        rule_set: the rule set whose imports to resolve.
-        base_location: the location of ``rule_set`` (added to the visited set so
-            a rule set does not re-import itself).
-        loader: callable mapping an import URL to SRL text. Defaults to reading
-            local files / http(s) URLs. Injectable for tests and offline use.
-
-    Returns:
-        A resolved rule set (``is_resolved`` is True) combining this rule set and
-        all transitively imported rule sets. The merged prologue keeps this rule
-        set's base/prefixes/version but drops imports.
-    """
-    from ..parser import SRLParser  # local import to avoid a cycle
-
-    load = loader or _default_loader
-    parser = SRLParser()
-
-    combined_rules = list(rule_set.rules)
-    combined_data = list(rule_set.data_blocks)
-    combined_decls = list(rule_set.declarations)
-
-    visited: Set[str] = set()
-    if base_location:
-        visited.add(base_location)
-
-    def _recurse(imports: List[IRI]) -> None:
-        for imp in imports:
-            url = imp.value if isinstance(imp, IRI) else str(imp)
-            if url in visited:
+    def visit(document: RuleSet, location: str | None) -> None:
+        merged.rules.extend(document.rules)
+        merged.targeted_rules.extend(document.targeted_rules)
+        merged.data_blocks.extend(replace(b, source=location) for b in document.data_blocks)
+        merged.declarations.extend(document.declarations)
+        for ref in document.imports:
+            uri = urljoin(location or "", ref.value)
+            if not urlsplit(uri).scheme and loader is None:
+                uri = Path(uri).resolve().as_uri()
+            if not options.enabled:
+                raise ImportResolutionError(f"Imports disabled: {uri}")
+            if uri in seen:
                 continue
-            visited.add(url)
-            text = load(url)
-            imported = parser.parse(text)
-            combined_rules.extend(imported.rules)
-            combined_data.extend(imported.data_blocks)
-            combined_decls.extend(imported.declarations)
-            _recurse(imported.prologue.imports)
+            seen.add(uri)
+            try:
+                imported = parser.parse(options.load(uri, loader), source=uri)
+            except Exception as exc:
+                raise ImportResolutionError(
+                    f"Could not import {uri} from {location}: {exc}"
+                ) from exc
+            visit(imported, uri)
 
-    _recurse(rule_set.prologue.imports)
-
-    merged_prologue = Prologue(
-        base=rule_set.prologue.base,
-        prefixes=dict(rule_set.prologue.prefixes),
-        version=rule_set.prologue.version,
-        imports=[],  # resolved away
-    )
-    return RuleSet(
-        prologue=merged_prologue,
-        rules=combined_rules,
-        data_blocks=combined_data,
-        declarations=combined_decls,
-    )
+    visit(rule_set, root)
+    return merged

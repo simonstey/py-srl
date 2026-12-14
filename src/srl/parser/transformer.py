@@ -2,17 +2,24 @@
 Lark transformer converting the parse tree to AST nodes.
 
 Maps the Lark parse tree (grammar.lark) to the AST nodes in srl.ast.nodes,
-following the Shape Rules abstract syntax and the 2026-07 grammar restructuring.
+following the SPARQL 1.2 RL abstract syntax (11 December 2026).
 """
 
+import re
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Callable, Dict, List, cast
+from urllib.parse import urljoin
 
-from lark import Token, Transformer
+from lark import Token, Transformer, v_args
+from lark.tree import Meta
 
+from ..ast import Expression
 from ..ast.nodes import (
     IRI,
+    AggregateName,
+    AggregationAssignment,
+    AggregationFunction,
     Assignment,
     BinaryOp,
     BinaryOperator,
@@ -22,6 +29,7 @@ from ..ast.nodes import (
     DataBlock,
     Declaration,
     FunctionCall,
+    GroupElement,
     InverseDeclaration,
     InversePath,
     Literal,
@@ -73,27 +81,30 @@ class _Node:
     annotations: List[tuple] = field(default_factory=list)
 
 
-STANDARD_PREFIXES: Dict[str, str] = {
-    "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
-    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
-    "xsd": "http://www.w3.org/2001/XMLSchema#",
-    "sh": "http://www.w3.org/ns/shacl#",
-    "srl": "http://www.w3.org/ns/shacl-rules#",
-    "sparql": "http://www.w3.org/ns/sparql#",
-    "owl": "http://www.w3.org/2002/07/owl#",
-    "dc": "http://purl.org/dc/elements/1.1/",
-    "dcterms": "http://purl.org/dc/terms/",
-    "foaf": "http://xmlns.com/foaf/0.1/",
-    "skos": "http://www.w3.org/2004/02/skos/core#",
-}
+def _unescape(value: str) -> str:
+    def decode(match: re.Match[str]) -> str:
+        escape = match[1]
+        if escape.startswith(("u", "U")):
+            code = int(escape[1:], 16)
+            if 0xD800 <= code <= 0xDFFF or code > 0x10FFFF:
+                raise ValueError("Invalid Unicode scalar")
+            return chr(code)
+        return dict(t="\t", n="\n", r="\r", f="\f", b="\b").get(escape, escape)
+
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", decode, value)
 
 
 class SRLTransformer(Transformer):
     """Transform a Lark parse tree into an SRL AST."""
 
-    def __init__(self, extensions: bool = False):
+    def __init__(
+        self, extensions: bool = False, source: str | None = None, context: Prologue | None = None
+    ) -> None:
         super().__init__()
-        self._prefixes: Dict[str, str] = dict(STANDARD_PREFIXES)
+        self.source = source
+        self.base = context.base if context else (IRI(source) if source else None)
+        self.version = context.version if context else None
+        self._prefixes = {k: v.value for k, v in context.prefixes.items()} if context else {}
         self.extensions = extensions
         # Monotonic counter for RDF-1.2 desugaring blank nodes.
         self._bnode_counter = 0
@@ -117,14 +128,14 @@ class SRLTransformer(Transformer):
         return BlankNode(label=f"sx{uuid.uuid4().hex}_{kind}{self._bnode_counter}")
 
     @staticmethod
-    def _as_node(x) -> "_Node":
+    def _as_node(x: object) -> _Node:
         """Wrap a bare term as a side-effect-free ``_Node`` (idempotent)."""
         return x if isinstance(x, _Node) else _Node(head=x)
 
-    def _make_trivial_builtin(self, bic_name: str):
+    def _make_trivial_builtin(self, bic_name: str) -> Callable[[list], BuiltInCall]:
         """Return a rule handler emitting ``BuiltInCall(bic_name, items)``."""
 
-        def handler(items):
+        def handler(items: list) -> BuiltInCall:
             return self._bic(bic_name, items)
 
         return handler
@@ -133,10 +144,10 @@ class SRLTransformer(Transformer):
     # Top-level structure
     # ------------------------------------------------------------------
 
-    def rule_set(self, items):
+    def rule_set(self, items: list) -> RuleSet:
         """[1] RuleSet ::= (Prologue1 | Rule | Data)*"""
         self._bnode_counter = 0
-        prologue = Prologue()
+        prologue = Prologue(base=self.base)
         rules = []
         data_blocks = []
         declarations = []
@@ -165,7 +176,7 @@ class SRLTransformer(Transformer):
         )
 
     @staticmethod
-    def _apply_prologue_decl(prologue: Prologue, item) -> None:
+    def _apply_prologue_decl(prologue: Prologue, item: tuple) -> None:
         decl_type, value = item
         if decl_type == "base":
             prologue.base = value
@@ -177,61 +188,71 @@ class SRLTransformer(Transformer):
         elif decl_type == "imports":
             prologue.imports.append(value)
 
-    def prologue1(self, items):
+    def prologue1(self, items: list) -> object:
         """[5] Prologue1 ::= BaseDecl | PrefixDecl | VersionDecl | ImportsDecl"""
         return items[0]
 
-    def base_decl(self, items):
+    def base_decl(self, items: list) -> object:
+        self.base = items[0]
         return ("base", items[0])
 
-    def prefix_decl(self, items):
+    def prefix_decl(self, items: list) -> object:
         prefix_token = str(items[0]).rstrip(":")
         iri = items[1]
         iri_str = iri.value if isinstance(iri, IRI) else str(iri)
         self._prefixes[prefix_token] = iri_str
         return ("prefix", (prefix_token, IRI(iri_str)))
 
-    def version_decl(self, items):
+    def version_decl(self, items: list) -> object:
+        self.version = items[0]
         return ("version", items[0])
 
-    def version_specifier(self, items):
+    def version_specifier(self, items: list) -> str:
         # STRING_LITERAL1 | STRING_LITERAL2 token -> stripped string value.
         token = str(items[0])
-        return token[1:-1]
+        return _unescape(token[1:-1])
 
-    def imports_decl(self, items):
+    def imports_decl(self, items: list) -> object:
         return ("imports", items[0])
 
     # ------------------------------------------------------------------
     # Rules and declarations
     # ------------------------------------------------------------------
 
-    def rule(self, items):
-        """[11] Rule ::= Rule1 | Rule2 | Declaration"""
+    @v_args(meta=True)
+    def rule(self, meta: Meta, items: list) -> object:
+        item = items[0]
+        rule = item.rule if isinstance(item, TargetedRule) else item
+        if isinstance(rule, Rule):
+            rule.line = meta.line
+            rule.source = self.source
+            rule.version = self.version
+            rule.base = self.base
+        """Normalize strict and legacy rules."""
         return items[0] if items else None
 
-    def declaration(self, items):
+    def declaration(self, items: list) -> object:
         return items[0] if items else None
 
-    def transitive_decl(self, items):
+    def transitive_decl(self, items: list) -> TransitiveDeclaration:
         return TransitiveDeclaration(predicate=items[0])
 
-    def symmetric_decl(self, items):
-        """[27] '(' iri ')' 'SYMMETRIC' (postfix)"""
+    def symmetric_decl(self, items: list) -> SymmetricDeclaration:
+        """Legacy '(' iri ')' 'SYMMETRIC' (postfix)"""
         return SymmetricDeclaration(predicate=items[0])
 
-    def inverse_decl(self, items):
+    def inverse_decl(self, items: list) -> InverseDeclaration:
         return InverseDeclaration(predicate1=items[0], predicate2=items[1])
 
-    def for_clause(self, items):
+    def for_clause(self, items: list) -> object:
         """Extension: 'FOR' Var 'IN' iri -> (marker, Variable, IRI)."""
         return ("for", items[0], items[1])
 
     @staticmethod
-    def _is_for_clause(item) -> bool:
+    def _is_for_clause(item: object) -> bool:
         return isinstance(item, tuple) and len(item) == 3 and item[0] == "for"
 
-    def _extract_for_clause(self, items):
+    def _extract_for_clause(self, items: list) -> tuple[tuple | None, list]:
         """Split an optional for-clause tuple out of the item list.
 
         Returns (for_clause_or_None, remaining_items).
@@ -245,7 +266,7 @@ class SRLTransformer(Transformer):
                 rest.append(item)
         return for_clause, rest
 
-    def _wrap_targeted(self, rule: Rule, for_clause):
+    def _wrap_targeted(self, rule: Rule, for_clause: tuple) -> TargetedRule:
         """Wrap ``rule`` in a TargetedRule using the parsed for-clause."""
         _, focus_var, shape = for_clause
         return TargetedRule(
@@ -255,21 +276,23 @@ class SRLTransformer(Transformer):
             direction="rule-to-shape",
         )
 
-    def rule1(self, items):
-        """[12] Rule1 ::= 'RULE' iri? for_clause? HeadTemplate 'WHERE' BodyPattern"""
+    def rule1(self, items: list) -> Rule | TargetedRule:
+        ground = any(isinstance(x, Token) and x.type == "GROUND" for x in items)
+        items = [x for x in items if not isinstance(x, Token)]
+        """[11] Rule ::= 'RULE' iri? HeadTemplate 'WHERE' 'GROUND'? BodyPattern"""
         for_clause, rest = self._extract_for_clause(items)
         # Remaining items are [iri?, head, body].
         if len(rest) == 3:
             rule_iri, head, body = rest
         else:
             rule_iri, (head, body) = None, rest
-        rule = Rule(head=head, body=body, iri=rule_iri)
+        rule = Rule(head=head, body=body, iri=rule_iri, evalground=ground)
         if for_clause is not None:
             return self._wrap_targeted(rule, for_clause)
         return rule
 
-    def rule2(self, items):
-        """[13] Rule2 ::= 'IF' BodyPattern 'THEN' iri? for_clause? HeadTemplate"""
+    def rule2(self, items: list) -> Rule | TargetedRule:
+        """Legacy Rule2 ::= 'IF' BodyPattern 'THEN' iri? for_clause? HeadTemplate"""
         for_clause, rest = self._extract_for_clause(items)
         # Remaining items are [body, iri?, head].
         if len(rest) == 3:
@@ -282,22 +305,22 @@ class SRLTransformer(Transformer):
             return self._wrap_targeted(rule, for_clause)
         return rule
 
-    def head_template(self, items):
-        """[15] HeadTemplate ::= '{' TriplesBlockTemplate? '}'"""
+    def head_template(self, items: list) -> RuleHead:
+        """[13] HeadTemplate ::= '{' TriplesBlockTemplate? '}'"""
         templates = items[0] if items else []
         return RuleHead(templates=templates)
 
-    def body_pattern(self, items):
-        """[16] BodyPattern ::= '{' BodyTriplesBlock? (BodyNotTriples '.'? BodyTriplesBlock?)* '}'"""
+    def body_pattern(self, items: list) -> RuleBody:
+        """[14] BodyPattern ::= '{' BodyTriplesBlock? (BodyNotTriples '.'? BodyTriplesBlock?)* '}'"""
         return RuleBody(elements=self._flatten(items))
 
-    def data(self, items):
-        """[14] Data ::= 'DATA' '{' DataTriplesBlock? '}'"""
+    def data(self, items: list) -> DataBlock:
+        """[12] Data ::= 'DATA' '{' DataTriplesBlock? '}'"""
         triples = items[0] if items else []
-        return DataBlock(triples=triples)
+        return DataBlock(triples=triples, version=self.version)
 
     @staticmethod
-    def _flatten(items):
+    def _flatten(items: list) -> list:
         out = []
         for item in items:
             if item is None:
@@ -312,29 +335,52 @@ class SRLTransformer(Transformer):
     # Body elements
     # ------------------------------------------------------------------
 
-    def body_not_triples(self, items):
+    def body_not_triples(self, items: list) -> object:
         return items[0]
 
-    def body_basic_not_triples(self, items):
+    def body_basic_not_triples(self, items: list) -> object:
         return items[0]
 
-    def body_basic(self, items):
-        """[24] BodyBasic -> flat list of triple patterns + filters"""
+    def body_basic(self, items: list) -> object:
+        """[19] NegationPattern -> flat list of triple patterns + filters"""
         return self._flatten(items)
 
-    def filter(self, items):
+    def filter(self, items: list) -> ConditionExpression:
         return ConditionExpression(expression=items[0])
 
-    def constraint(self, items):
+    def constraint(self, items: list) -> object:
         return items[0]
 
-    def negation(self, items):
-        """[23] Negation ::= 'NOT' '{' BodyBasic '}'"""
-        body_patterns = items[0] if items else []
-        return NegationElement(body_patterns=body_patterns)
+    def negation(self, items: list) -> NegationElement:
+        return NegationElement(items[-1], evalground=len(items) == 2)
 
-    def assignment(self, items):
-        """[26] Assignment ::= 'SET' '(' Var ':=' Expression ')'"""
+    def group_pattern(self, items: list) -> tuple:
+        return tuple(self._flatten(items))
+
+    def list_vars(self, items: list[Variable]) -> tuple[Variable, ...]:
+        return tuple(items)
+
+    def aggregation_assignments(
+        self, items: list[AggregationAssignment]
+    ) -> tuple[AggregationAssignment, ...]:
+        return tuple(items)
+
+    def aggregation_assignment(self, items: list) -> AggregationAssignment:
+        return AggregationAssignment(items[0], items[-1])
+
+    def aggregation_function(self, items: list) -> AggregationFunction:
+        arg = items[-1] if isinstance(items[-1], Variable) else None
+        return AggregationFunction(AggregateName(str(items[0]).upper()), arg, len(items) == 3)
+
+    def group_aggregate(self, items: list) -> GroupElement:
+        return GroupElement(
+            items[0] if len(items) == 3 else (),
+            items[-2],
+            () if isinstance(items[-1], Token) else items[-1],
+        )
+
+    def assignment(self, items: list) -> Assignment:
+        """[21] Assignment ::= 'SET' '(' Var ':=' Expression ')'"""
         # Drop the ASSIGN_OP (':=') token if the lexer kept it in the tree.
         parts = [i for i in items if not (isinstance(i, Token) and i.type == "ASSIGN_OP")]
         var, expr = parts
@@ -344,121 +390,121 @@ class SRLTransformer(Transformer):
     # Data family (ground triples: no variables, no paths)
     # ------------------------------------------------------------------
 
-    def data_triples_block(self, items):
+    def data_triples_block(self, items: list) -> object:
         return self._flatten_triples(items, TripleTemplate)
 
-    def triples_same_subject_data(self, items):
+    def triples_same_subject_data(self, items: list) -> object:
         return self._emit_same_subject(items, TripleTemplate)
 
-    def property_list_not_empty_data(self, items):
+    def property_list_not_empty_data(self, items: list) -> object:
         return self._pairs(items)
 
-    def verb_data(self, items):
-        """[32] VerbData ::= iri | 'a'"""
+    def verb_data(self, items: list) -> object:
+        """[34] VerbData ::= iri | 'a'"""
         if items and isinstance(items[0], Token) and items[0].type == "TYPE_A":
             return RDF_TYPE
         return items[0]
 
-    def object_list_data(self, items):
+    def object_list_data(self, items: list) -> object:
         return list(items)
 
-    def object_data(self, items):
+    def object_data(self, items: list) -> object:
         return self._object_with_annotations(items)
 
-    def graph_node_data(self, items):
+    def graph_node_data(self, items: list) -> object:
         return items[0]
 
-    def rdf_term_data(self, items):
+    def rdf_term_data(self, items: list) -> object:
         return self._nil_or_first(items)
 
-    def triple_term_data(self, items):
+    def triple_term_data(self, items: list) -> TripleTerm:
         return self._triple_term(items)
 
-    def triple_term_subject_data(self, items):
+    def triple_term_subject_data(self, items: list) -> object:
         return items[0]
 
-    def triple_term_object_data(self, items):
+    def triple_term_object_data(self, items: list) -> object:
         return items[0]
 
     # ------------------------------------------------------------------
     # Template family (rule heads: variables, no paths)
     # ------------------------------------------------------------------
 
-    def triples_block_template(self, items):
+    def triples_block_template(self, items: list) -> object:
         return self._flatten_triples(items, TripleTemplate)
 
-    def triples_same_subject_template(self, items):
+    def triples_same_subject_template(self, items: list) -> object:
         return self._emit_same_subject(items, TripleTemplate)
 
-    def property_list_not_empty_template(self, items):
+    def property_list_not_empty_template(self, items: list) -> object:
         return self._pairs(items)
 
-    def object_list_template(self, items):
+    def object_list_template(self, items: list) -> object:
         return list(items)
 
-    def object_template(self, items):
+    def object_template(self, items: list) -> object:
         return self._object_with_annotations(items)
 
-    def graph_node_template(self, items):
+    def graph_node_template(self, items: list) -> object:
         return items[0]
 
     # ------------------------------------------------------------------
     # Pattern family (rule bodies: variables AND paths)
     # ------------------------------------------------------------------
 
-    def body_triples_block(self, items):
+    def body_triples_block(self, items: list) -> object:
         return items[0] if items else []
 
-    def triples_block_pattern(self, items):
+    def triples_block_pattern(self, items: list) -> object:
         return self._flatten_triples(items, TriplePattern)
 
-    def triples_same_subject_pattern(self, items):
+    def triples_same_subject_pattern(self, items: list) -> object:
         return self._emit_same_subject(items, TriplePattern)
 
-    def property_list_not_empty_pattern(self, items):
+    def property_list_not_empty_pattern(self, items: list) -> object:
         return self._pairs(items)
 
-    def object_list_pattern(self, items):
+    def object_list_pattern(self, items: list) -> object:
         return list(items)
 
-    def object_pattern(self, items):
+    def object_pattern(self, items: list) -> object:
         return self._object_with_annotations(items)
 
-    def graph_node_pattern(self, items):
+    def graph_node_pattern(self, items: list) -> object:
         return items[0]
 
-    def verb(self, items):
-        """[86] Verb ::= VarOrIri | 'a'"""
+    def verb(self, items: list) -> object:
+        """[88] Verb ::= VarOrIri | 'a'"""
         if items and isinstance(items[0], Token) and items[0].type == "TYPE_A":
             return RDF_TYPE
         return items[0]
 
-    def verb_path(self, items):
+    def verb_path(self, items: list) -> object:
         return items[0] if items else None
 
-    def verb_simple(self, items):
+    def verb_simple(self, items: list) -> object:
         return items[0] if items else None
 
     # ------------------------------------------------------------------
     # Triple terms (shared template/pattern positions)
     # ------------------------------------------------------------------
 
-    def triple_term(self, items):
+    def triple_term(self, items: list) -> TripleTerm:
         return self._triple_term(items)
 
-    def triple_term_subject(self, items):
+    def triple_term_subject(self, items: list) -> object:
         return items[0]
 
-    def triple_term_object(self, items):
+    def triple_term_object(self, items: list) -> object:
         return items[0]
 
-    def expr_triple_term(self, items):
+    def expr_triple_term(self, items: list) -> TripleTerm:
         return self._triple_term(items)
 
-    def expr_triple_term_subject(self, items):
+    def expr_triple_term_subject(self, items: list) -> object:
         return items[0]
 
-    def expr_triple_term_object(self, items):
+    def expr_triple_term_object(self, items: list) -> object:
         return items[0]
 
     # ------------------------------------------------------------------
@@ -467,8 +513,8 @@ class SRLTransformer(Transformer):
     # terms/tuples, so one implementation serves data / template / pattern.
     # ------------------------------------------------------------------
 
-    def _make_collection(self, elem_nodes):
-        """[38]/[60]/[74] ``( e1 .. en )`` -> rdf:first/rdf:rest/rdf:nil chain.
+    def _make_collection(self, elem_nodes: list) -> _Node:
+        """[42]/[64]/[78] ``( e1 .. en )`` -> rdf:first/rdf:rest/rdf:nil chain.
 
         Head is the first fresh blank node; the empty ``()`` never reaches here
         (it lexes as NIL -> rdf:nil).
@@ -485,28 +531,28 @@ class SRLTransformer(Transformer):
             side.append((b, RDF_REST, rest))
         return _Node(head=bnodes[0], side=side)
 
-    def collection_data(self, items):
+    def collection_data(self, items: list) -> _Node:
         return self._make_collection(items)
 
     collection_template = collection_data
     collection_pattern = collection_data
 
-    def triples_node_data(self, items):
-        """[36]/[58]/[72] pass through the collection / bnode-list ``_Node``."""
+    def triples_node_data(self, items: list) -> object:
+        """[38]/[60]/[74] pass through the collection / bnode-list ``_Node``."""
         return items[0]
 
     triples_node_template = triples_node_data
     triples_node_pattern = triples_node_data
 
-    def property_list_data(self, items):
-        """[30]/[53]/[68] optional property list -> pairs (or empty)."""
+    def property_list_data(self, items: list) -> object:
+        """[32]/[55]/[70] optional property list -> pairs (or empty)."""
         return items[0] if items and items[0] is not None else []
 
     property_list_template = property_list_data
     property_list_pattern = property_list_data
 
-    def _make_bnode_property_list(self, pairs):
-        """[37]/[59]/[73] ``[ p o ; ... ]`` -> fresh bnode subject + its triples.
+    def _make_bnode_property_list(self, pairs: list) -> _Node:
+        """[41]/[63]/[77] ``[ p o ; ... ]`` -> fresh bnode subject + its triples.
 
         The empty ``[]`` never reaches here (it lexes as ANON).
         """
@@ -519,32 +565,32 @@ class SRLTransformer(Transformer):
             side += self._expand_annotations(b, pred, obj_node.head, obj_node.annotations)
         return _Node(head=b, side=side)
 
-    def blank_node_property_list_data(self, items):
+    def blank_node_property_list_data(self, items: list) -> _Node:
         return self._make_bnode_property_list(items[0])
 
     blank_node_property_list_template = blank_node_property_list_data
     blank_node_property_list_pattern = blank_node_property_list_data
 
-    def reifier(self, items):
-        """[78]/[41] ``~ id?`` -> ('reifier', reifier_id | None)."""
+    def reifier(self, items: list) -> object:
+        """[80]/[43] ``~ id?`` -> ('reifier', reifier_id | None)."""
         return ("reifier", items[0] if items else None)
 
     reifier_data = reifier
 
-    def reifier_id(self, items):
-        """[79]/[42] the reifier IRI / blank node / (pattern-only) Var."""
+    def reifier_id(self, items: list) -> object:
+        """[81]/[44] the reifier IRI / blank node / (pattern-only) Var."""
         return items[0]
 
     reifier_id_data = reifier_id
 
-    def _reifier_head(self, reifier):
+    def _reifier_head(self, reifier: tuple | None) -> object:
         """The reifier term: the given id, else a fresh blank node."""
         if reifier is not None and reifier[1] is not None:
             return reifier[1]
         return self._fresh_bnode("r")
 
-    def _make_reified_triple(self, items):
-        """[80]/[44] ``<< s p o ~x? >>`` as a term.
+    def _make_reified_triple(self, items: list) -> _Node:
+        """[82]/[46] ``<< s p o ~x? >>`` as a term.
 
         Does NOT assert the base triple; emits ``reifier rdf:reifies
         <<( s p o )>>``. Head is the reifier (fresh bnode when no ``~id``).
@@ -557,20 +603,20 @@ class SRLTransformer(Transformer):
         side = list(subj.side) + list(obj.side) + [(r, RDF_REIFIES, tt)]
         return _Node(head=r, side=side)
 
-    def reified_triple(self, items):
+    def reified_triple(self, items: list) -> _Node:
         return self._make_reified_triple(items)
 
     reified_triple_data = reified_triple
 
-    def reified_triple_subject(self, items):
+    def reified_triple_subject(self, items: list) -> object:
         return items[0]
 
     reified_triple_object = reified_triple_subject
     reified_triple_subject_data = reified_triple_subject
     reified_triple_object_data = reified_triple_subject
 
-    def reified_triple_block_data(self, items):
-        """[43]/[63]/[66] ``<< s p o >> :q :z``: the reifier is the subject of
+    def reified_triple_block_data(self, items: list) -> object:
+        """[45]/[65]/[68] ``<< s p o >> :q :z``: the reifier is the subject of
         a further property list. Returns ``[subject_node, pairs]`` in the shape
         ``triples_same_subject_*`` expects (base still NOT asserted)."""
         node = self._as_node(items[0])
@@ -580,8 +626,8 @@ class SRLTransformer(Transformer):
     reified_triple_block_template = reified_triple_block_data
     reified_triple_block_pattern = reified_triple_block_data
 
-    def annotation_data(self, items):
-        """[39]/[61]/[75] ordered annotation list on an object.
+    def annotation_data(self, items: list) -> object:
+        """[41]/[63]/[77] ordered annotation list on an object.
 
         Entries are ('reifier', id | None) and ('block', pairs), applied by
         ``_expand_annotations`` once the enclosing (s, p, o) is known.
@@ -591,8 +637,8 @@ class SRLTransformer(Transformer):
     annotation_template = annotation_data
     annotation_pattern = annotation_data
 
-    def annotation_block_data(self, items):
-        """[40]/[62]/[76] ``{| p o ; ... |}`` -> ('block', pairs)."""
+    def annotation_block_data(self, items: list) -> object:
+        """[42]/[64]/[78] ``{| p o ; ... |}`` -> ('block', pairs)."""
         return ("block", items[0])
 
     annotation_block_template = annotation_block_data
@@ -602,25 +648,25 @@ class SRLTransformer(Transformer):
     # Property paths
     # ------------------------------------------------------------------
 
-    def path(self, items):
+    def path(self, items: list) -> object:
         return items[0]
 
-    def path_sequence(self, items):
+    def path_sequence(self, items: list) -> object:
         if not items:
             return None
         if len(items) == 1:
             return items[0]
         return PathSequence(elements=list(items))
 
-    def path_elt_or_inverse(self, items):
+    def path_elt_or_inverse(self, items: list) -> object:
         if len(items) == 2:
             first = items[0]
             if isinstance(first, Token) and str(first) == "^":
                 return InversePath(path=items[1])
         return items[0]
 
-    def path_elt(self, items):
-        """[91] PathElt ::= iri | 'a' | '(' Path ')'"""
+    def path_elt(self, items: list) -> object:
+        """[93] PathElt ::= iri | 'a' | '(' Path ')'"""
         if items and isinstance(items[0], Token) and items[0].type == "TYPE_A":
             return RDF_TYPE
         return items[0]
@@ -629,65 +675,54 @@ class SRLTransformer(Transformer):
     # Terms
     # ------------------------------------------------------------------
 
-    def var_or_rdf_term(self, items):
+    def var_or_rdf_term(self, items: list) -> object:
         return self._nil_or_first(items)
 
-    def var_or_iri(self, items):
+    def var_or_iri(self, items: list) -> object:
         return items[0]
 
-    def var(self, items):
+    def var(self, items: list) -> Variable:
         token = items[0]
         return Variable(name=str(token)[1:])  # strip ? or $
 
-    def iri(self, items):
-        if isinstance(items[0], IRI):
-            return items[0]
-        if isinstance(items[0], Token):
-            token = str(items[0])
-            if token.startswith("<") and token.endswith(">"):
-                return IRI(token[1:-1])
-            if ":" in token:
-                prefix, local = token.split(":", 1)
-                if prefix in self._prefixes:
-                    return IRI(self._prefixes[prefix] + local)
-            return IRI(token)
+    def iri(self, items: list[IRI]) -> IRI:
         return items[0]
 
-    def prefixed_name(self, items):
-        token = str(items[0])
-        if ":" in token:
-            prefix, local = token.split(":", 1)
-            if prefix in self._prefixes:
-                return IRI(self._prefixes[prefix] + local)
-            return IRI(f"{prefix}:{local}")
-        return IRI(token)
+    def prefixed_name(self, items: list[Token]) -> IRI:
+        prefix, local = str(items[0]).split(":", 1)
+        if prefix not in self._prefixes:
+            raise ValueError(f"Undeclared prefix {prefix}:")
+        return IRI(self._prefixes[prefix] + _unescape(local))
 
-    def rdf_literal(self, items):
+    def rdf_literal(self, items: list) -> Literal:
         value = items[0]
         if len(items) > 1:
             modifier = items[1]
             if isinstance(modifier, str) and modifier.startswith("@"):
-                return Literal(value=value, language=modifier[1:])
+                lang, sep, direction = modifier[1:].partition("--")
+                if sep and direction not in ("ltr", "rtl"):
+                    raise ValueError("Invalid base direction")
+                return Literal(value=value, language=lang, direction=direction or None)
             if isinstance(modifier, IRI):
                 return Literal(value=value, datatype=modifier)
         return Literal(value=value)
 
-    def string(self, items):
+    def string(self, items: list) -> str:
         token = str(items[0])
         if token.startswith('"""') or token.startswith("'''"):
-            return token[3:-3]
-        return token[1:-1]
+            return _unescape(token[3:-3])
+        return _unescape(token[1:-1])
 
-    def numeric_literal(self, items):
+    def numeric_literal(self, items: list) -> object:
         return items[0]
 
-    def numeric_literal_unsigned(self, items):
+    def numeric_literal_unsigned(self, items: list) -> Literal:
         return self._numeric(str(items[0]))
 
-    def numeric_literal_positive(self, items):
+    def numeric_literal_positive(self, items: list) -> Literal:
         return self._numeric(str(items[0]))
 
-    def numeric_literal_negative(self, items):
+    def numeric_literal_negative(self, items: list) -> Literal:
         return self._numeric(str(items[0]))
 
     @staticmethod
@@ -700,11 +735,11 @@ class SRLTransformer(Transformer):
             dt = "http://www.w3.org/2001/XMLSchema#integer"
         return Literal(value=value, datatype=IRI(dt))
 
-    def boolean_literal(self, items):
+    def boolean_literal(self, items: list) -> Literal:
         value = str(items[0]).lower() if items else "true"
         return Literal(value=value, datatype=IRI("http://www.w3.org/2001/XMLSchema#boolean"))
 
-    def blank_node(self, items):
+    def blank_node(self, items: list) -> BlankNode:
         token = str(items[0])
         if token.startswith("_:"):
             return BlankNode(label=token[2:])
@@ -714,30 +749,30 @@ class SRLTransformer(Transformer):
     # Expressions
     # ------------------------------------------------------------------
 
-    def expression(self, items):
+    def expression(self, items: list) -> object:
         return items[0]
 
-    def conditional_or_expression(self, items):
+    def conditional_or_expression(self, items: list) -> object:
         return self._left_assoc_named(items, BinaryOperator.OR)
 
-    def conditional_and_expression(self, items):
+    def conditional_and_expression(self, items: list) -> object:
         return self._left_assoc_named(items, BinaryOperator.AND)
 
     @staticmethod
-    def _left_assoc_named(items, op):
+    def _left_assoc_named(items: list, op: BinaryOperator) -> Expression:
         if len(items) == 1:
-            return items[0]
-        result = items[0]
+            return cast(Expression, items[0])
+        result: Expression = items[0]
         i = 1
         while i < len(items):
             result = BinaryOp(operator=op, left=result, right=items[i + 1])
             i += 2
         return result
 
-    def value_logical(self, items):
+    def value_logical(self, items: list) -> object:
         return items[0]
 
-    def relational_expression(self, items):
+    def relational_expression(self, items: list) -> object:
         if len(items) == 1:
             return items[0]
         left = items[0]
@@ -769,10 +804,16 @@ class SRLTransformer(Transformer):
                 return UnaryOp(operator=UnaryOperator.NOT, operand=in_call)
         return left
 
-    def numeric_expression(self, items):
+    def numeric_expression(self, items: list) -> object:
         return items[0]
 
-    def additive_expression(self, items):
+    def signed_product(self, items: list) -> tuple[str, object]:
+        first = items[0].value
+        items[0] = self._numeric(first[1:])
+        return first[0], self.multiplicative_expression(items)
+
+    def additive_expression(self, items: list) -> object:
+        items = [part for i in items for part in (i if isinstance(i, tuple) else (i,))]
         if len(items) == 1:
             return items[0]
         result = items[0]
@@ -785,7 +826,7 @@ class SRLTransformer(Transformer):
             i += 2
         return result
 
-    def multiplicative_expression(self, items):
+    def multiplicative_expression(self, items: list) -> object:
         if len(items) == 1:
             return items[0]
         result = items[0]
@@ -798,7 +839,7 @@ class SRLTransformer(Transformer):
             i += 2
         return result
 
-    def unary_expression(self, items):
+    def unary_expression(self, items: list) -> object:
         if len(items) == 1:
             return items[0]
         op_token = str(items[0])
@@ -808,46 +849,46 @@ class SRLTransformer(Transformer):
             "+": UnaryOperator.PLUS,
             "-": UnaryOperator.MINUS,
         }
-        return UnaryOp(operator=op_map.get(op_token), operand=operand)
+        return UnaryOp(operator=op_map[op_token], operand=operand)
 
-    def primary_expression(self, items):
+    def primary_expression(self, items: list) -> object:
         return items[0]
 
-    def bracketted_expression(self, items):
+    def bracketted_expression(self, items: list) -> object:
         return items[0]
 
-    def built_in_call(self, items):
+    def built_in_call(self, items: list) -> object:
         return items[0]
 
-    def iri_or_function(self, items):
-        """[116] iriOrFunction ::= iri ArgList?"""
+    def iri_or_function(self, items: list) -> object:
+        """[121] iriOrFunction ::= iri ArgList?"""
         function_iri = items[0]
         if len(items) > 1:
             args = items[1] if isinstance(items[1], list) else [items[1]]
             return FunctionCall(function=function_iri, arguments=args)
         return function_iri
 
-    def function_call(self, items):
-        """[20] FunctionCall ::= iri ArgList"""
+    def function_call(self, items: list) -> FunctionCall:
+        """[118] FunctionCall ::= iri ArgList"""
         function_iri = items[0]
         args = items[1] if len(items) > 1 else []
         return FunctionCall(function=function_iri, arguments=args)
 
-    def arg_list(self, items):
+    def arg_list(self, items: list) -> object:
         if len(items) == 1 and isinstance(items[0], Token) and items[0].type == "NIL":
             return []
         return list(items) if items else []
 
-    def expression_list(self, items):
+    def expression_list(self, items: list) -> object:
         if len(items) == 1 and isinstance(items[0], Token) and items[0].type == "NIL":
             return []
         return list(items) if items else []
 
     # ------------------------------------------------------------------
-    # Built-in function builders (spec [121] only)
+    # Built-in function builders (spec [126] only)
     # ------------------------------------------------------------------
 
-    def _bic(self, name, items):
+    def _bic(self, name: str, items: list) -> BuiltInCall:
         return BuiltInCall(function_name=name, arguments=list(items))
 
     # Trivial built-in rules: grammar-rule name -> emitted BuiltInCall name.
@@ -906,23 +947,23 @@ class SRLTransformer(Transformer):
         "builtin_object": "OBJECT",
     }
 
-    def builtin_bnode(self, items):
+    def builtin_bnode(self, items: list) -> BuiltInCall:
         # BNODE ( expr ) | BNODE NIL  ->  drop NIL token to an empty arg list.
         args = [i for i in items if not (isinstance(i, Token) and i.type == "NIL")]
         return self._bic("BNODE", args)
 
-    def builtin_concat(self, items):
+    def builtin_concat(self, items: list) -> BuiltInCall:
         if len(items) == 1 and isinstance(items[0], list):
             items = items[0]
         return self._bic("CONCAT", items)
 
-    def builtin_now(self, items):
+    def builtin_now(self, items: list) -> BuiltInCall:
         return self._bic("NOW", [])
 
-    def builtin_uuid(self, items):
+    def builtin_uuid(self, items: list) -> BuiltInCall:
         return self._bic("UUID", [])
 
-    def builtin_struuid(self, items):
+    def builtin_struuid(self, items: list) -> BuiltInCall:
         return self._bic("STRUUID", [])
 
     # ------------------------------------------------------------------
@@ -930,12 +971,12 @@ class SRLTransformer(Transformer):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _nil_or_first(items):
+    def _nil_or_first(items: list) -> object:
         if items and isinstance(items[0], Token) and items[0].type == "NIL":
             return RDF_NIL
         return items[0]
 
-    def _emit_same_subject(self, items, kind):
+    def _emit_same_subject(self, items: list, kind: type) -> list:
         """Build the base triples for one subject, hoisting carrier side-triples.
 
         ``kind`` is ``TripleTemplate`` (data/template families) or
@@ -945,7 +986,7 @@ class SRLTransformer(Transformer):
         ``(predicate, object)`` list from ``_pairs`` (objects may be ``_Node``s
         carrying side-triples and annotations).
         """
-        # The ReifiedTripleBlock alternative ([43]/[63]/[66]) reduces to a single
+        # The ReifiedTripleBlock alternative ([45]/[65]/[68]) reduces to a single
         # child ``[subject_node, pairs]``; unwrap it to the two-item shape. The
         # other alternatives always yield a non-list ``items[0]``.
         if len(items) == 1 and isinstance(items[0], list):
@@ -957,7 +998,7 @@ class SRLTransformer(Transformer):
         for pred, obj in pairs:
             obj_node = self._as_node(obj)
             # A reified triple's predicate must be an IRI or Variable (spec
-            # productions [80]-[85]; TripleTerm invariant). Annotating an object
+            # productions [82]-[87]; TripleTerm invariant). Annotating an object
             # reached by a property path would reify `<<( s <path> o )>>`, which
             # is ill-formed — the sibling `<< s <path> o >>` forms reject paths
             # too, so reject the annotation form here for consistency.
@@ -976,7 +1017,7 @@ class SRLTransformer(Transformer):
             ]
         return triples
 
-    def _object_with_annotations(self, items):
+    def _object_with_annotations(self, items: list) -> _Node:
         """``ObjectData/Template/Pattern ::= GraphNode Annotation``.
 
         Wrap the graph node as a ``_Node`` and attach its (possibly empty)
@@ -990,7 +1031,7 @@ class SRLTransformer(Transformer):
             node.annotations.extend(items[1])
         return node
 
-    def _expand_annotations(self, s, p, o, annotations):
+    def _expand_annotations(self, s: object, p: object, o: object, annotations: list) -> list:
         """Expand an object's RDF-1.2 annotation list to side-triple tuples.
 
         The base triple ``(s, p, o)`` is asserted by the caller. Per RDF 1.2
@@ -1027,7 +1068,7 @@ class SRLTransformer(Transformer):
         return out
 
     @staticmethod
-    def _pairs(items):
+    def _pairs(items: list) -> list:
         """Turn [verb, objlist, verb, objlist, ...] into (predicate, object) pairs."""
         pairs = []
         i = 0
@@ -1045,14 +1086,14 @@ class SRLTransformer(Transformer):
         return pairs
 
     @staticmethod
-    def _triple_term(items):
+    def _triple_term(items: list) -> TripleTerm:
         """Build a TripleTerm from a [subject, predicate, object] item list.
         Shared by the data, template/pattern, and expression triple-term rules."""
         subj, verb, obj = items
         return TripleTerm(subject=subj, predicate=verb, object=obj)
 
     @staticmethod
-    def _flatten_triples(items, kind):
+    def _flatten_triples(items: list, kind: type) -> list:
         triples = []
         for item in items:
             if isinstance(item, list):
@@ -1065,11 +1106,17 @@ class SRLTransformer(Transformer):
     # Terminal pass-throughs
     # ------------------------------------------------------------------
 
-    def IRIREF(self, token):
-        return IRI(str(token)[1:-1])
+    def IRIREF(self, token: Token) -> IRI:
+        value = _unescape(str(token)[1:-1])
+        if self.base:
+            iri = urljoin(self.base.value, value)
+            if value.endswith("#") and not iri.endswith("#"):
+                iri += "#"
+            return IRI(iri)
+        return IRI(value)
 
-    def TRUE(self, token):
+    def TRUE(self, token: Token) -> Token:
         return token
 
-    def FALSE(self, token):
+    def FALSE(self, token: Token) -> Token:
         return token

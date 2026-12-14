@@ -1,0 +1,2 @@
+tests/shacl12-test-suite/tests/sparql-rl/** -text
+tests/browser/*.mjs -text

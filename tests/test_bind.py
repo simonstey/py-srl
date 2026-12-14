@@ -1,14 +1,15 @@
 """Test SET/CONCAT evaluation."""
 
 import logging
-from rdflib import Graph, Namespace, Literal
+
+from rdflib import Graph, Literal, Namespace
 
 from srl.engine import RuleEngine
 from srl.parser import SRLParser
 
-
 logger = logging.getLogger(__name__)
 EX = Namespace("http://example.org/")
+
 
 def test_bind_concat():
     """Test SET assignment with CONCAT function."""
@@ -34,7 +35,7 @@ def test_bind_concat():
     logger.info("Parsing rule set...")
     parser = SRLParser()
     rule_set = parser.parse(rule_text)
-    
+
     assert len(rule_set.rules) == 1
     rule = rule_set.rules[0]
     logger.info(f"Rule body elements: {len(rule.body.elements)}")
@@ -44,7 +45,7 @@ def test_bind_concat():
     result = engine.evaluate(g, inplace=False)
 
     logger.info(f"Result graph size: {len(result)}")
-    
+
     # Check for expected triple
     assert (EX.Person1, EX.fullName, Literal("John Doe")) in result
     logger.info("SET/CONCAT test passed.")
