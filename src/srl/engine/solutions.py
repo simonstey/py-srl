@@ -1,9 +1,4 @@
-"""
-Solution mapping operations for SHACL 1.2 Rules.
-
-Implements Section 5.1 of the specification: solution mappings,
-substitution, compatibility, merging, and graph matching.
-"""
+"""Multiset solution algebra and recursive RDF 1.2 pattern matching."""
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Union
@@ -11,6 +6,8 @@ from typing import Dict, List, Optional, Set, Union
 from rdflib import BNode, Graph
 from rdflib import Literal as RDFLiteral
 from rdflib import URIRef
+from rdflib.namespace import XSD
+from rdflib.term import Node
 
 from ..ast.nodes import (
     IRI,
@@ -18,46 +15,18 @@ from ..ast.nodes import (
     InversePath,
     Literal,
     PathSequence,
+    PropertyPath,
+)
+from ..ast.nodes import RDFTerm as SyntaxTerm
+from ..ast.nodes import (
     TriplePattern,
     TripleTemplate,
     TripleTerm,
     Variable,
 )
+from ..rdf.adapter import DirectionalLiteral, RDFTripleTerm
 
-try:  # rdflib >= 7 exposes Triple terms via rdflib.term.Triple (RDF-star)
-    from rdflib.term import Triple as RDFTripleTerm  # type: ignore
-except Exception:  # pragma: no cover - older rdflib
-    RDFTripleTerm = None
-
-# Type aliases for RDF terms
-RDFTerm = Union[URIRef, RDFLiteral, BNode]
-
-
-class UnrepresentableTripleTermError(Exception):
-    """Raised when a triple term must be added to a graph but the installed
-    rdflib exposes no triple-term type.
-
-    RDF 1.2 triple terms ``<<( s p o )>>`` — including those produced by
-    desugaring reified triples ``<< >>``, reifier annotations ``~`` and
-    annotation blocks ``{| |}`` into ``reifier rdf:reifies <<( s p o )>>`` —
-    parse and desugar correctly, but cannot be materialized into an rdflib
-    Graph when ``rdflib.term.Triple`` is unavailable (e.g. rdflib 7.5.0).
-    Instantiating such a term in a rule head or DATA block raises this with an
-    actionable message instead of an opaque ``Graph.add`` assertion downstream.
-    """
-
-
-def _materialize_triple_term(s: RDFTerm, p: RDFTerm, o: RDFTerm):
-    """Build an rdflib triple term, or raise if this rdflib exposes none."""
-    if RDFTripleTerm is not None:
-        return RDFTripleTerm((s, p, o))
-    raise UnrepresentableTripleTermError(
-        f"This rdflib version has no triple-term type, so the RDF 1.2 triple "
-        f"term <<( {s} {p} {o} )>> cannot be added to the result graph. Triple "
-        f"terms — and the reified-triple / reifier / annotation-block constructs "
-        f"that desugar to rdf:reifies triple terms — parse but are not evaluable "
-        f"here; upgrade to an rdflib with triple-term support to evaluate them."
-    )
+RDFTerm = Node
 
 
 @dataclass(frozen=True)
@@ -71,6 +40,7 @@ class SolutionMapping:
     """
 
     bindings: Dict[str, RDFTerm] = field(default_factory=dict)
+    bnodes: dict[str, BNode] = field(default_factory=dict, compare=False, repr=False)
 
     def __getitem__(self, var: Union[str, Variable]) -> Optional[RDFTerm]:
         """Get the binding for a variable."""
@@ -142,324 +112,119 @@ def merge(mu1: SolutionMapping, mu2: SolutionMapping) -> Optional[SolutionMappin
     return SolutionMapping(bindings=merged_bindings)
 
 
-def substitute_term(term: Union[Variable, IRI, Literal, BlankNode], mu: SolutionMapping) -> RDFTerm:
-    """
-    Apply substitution function μ̂ to an RDF term.
-
-    From Section 5.1:
-    "For a solution mapping μ, the substitution function μ̂ is defined as:
-    - μ̂(v) = μ(v) if v is a variable and v ∈ dom(μ)
-    - μ̂(t) = t otherwise"
-
-    Args:
-        term: Variable, IRI, Literal, or BlankNode
-        mu: Solution mapping
-
-    Returns:
-        Substituted RDF term
-    """
+def substitute_term(
+    term: SyntaxTerm, mu: SolutionMapping, bnode_map: dict[str, BNode] | None = None
+) -> Node:
     if isinstance(term, Variable):
-        if term.name in mu:
-            return mu[term.name]
-        else:
-            # Variable not bound - in evaluation context this is typically an error
-            raise ValueError(f"Variable {term.name} not bound in solution mapping")
-    elif isinstance(term, TripleTerm):
-        s = substitute_term(term.subject, mu)
-        p = substitute_term(term.predicate, mu)
-        o = substitute_term(term.object, mu)
-        return _materialize_triple_term(s, p, o)
-    elif isinstance(term, IRI):
+        value = mu[term]
+        if value is None:
+            raise ValueError(f"Unbound variable {term}")
+        return value
+    if isinstance(term, IRI):
         return URIRef(term.value)
-    elif isinstance(term, Literal):
-        if term.datatype:
-            dt = URIRef(term.datatype.value) if isinstance(term.datatype, IRI) else None
-            return RDFLiteral(term.value, datatype=dt)
-        elif term.language:
-            return RDFLiteral(term.value, lang=term.language)
-        else:
-            return RDFLiteral(term.value)
-    elif isinstance(term, BlankNode):
-        return BNode(term.label) if term.label else BNode()
-    elif isinstance(term, (InversePath, PathSequence)):
-        # Property paths are handled specially in graph matching, not substitution
-        # Return as-is for path evaluation
-        return term
-    else:
-        raise TypeError(f"Unknown term type: {type(term)}")
+    if isinstance(term, BlankNode):
+        if bnode_map is None:
+            return BNode(term.label)
+        return bnode_map.setdefault(term.label, BNode())
+    if isinstance(term, TripleTerm):
+        pred = substitute_term(term.predicate, mu, bnode_map)
+        if not isinstance(pred, URIRef):
+            raise ValueError("Invalid triple-term predicate")
+        return RDFTripleTerm(
+            substitute_term(term.subject, mu, bnode_map),
+            pred,
+            substitute_term(term.object, mu, bnode_map),
+        )
+    if term.direction:
+        return DirectionalLiteral(term.value, term.language or "", term.direction)
+    dt = URIRef(term.datatype.value) if term.datatype else None
+    return RDFLiteral(
+        term.value, lang=term.language, datatype=dt if dt != XSD.string else None, normalize=False
+    )
+
+
+def substitute_triple_template(
+    template: TripleTemplate, mu: SolutionMapping, bnode_map: dict[str, BNode] | None = None
+) -> tuple[Node, Node, Node] | None:
+    try:
+        s, p, o = (
+            substitute_term(t, mu, bnode_map)
+            for t in (template.subject, template.predicate, template.object)
+        )
+        if isinstance(s, (RDFLiteral, DirectionalLiteral)) or not isinstance(p, URIRef):
+            return None
+        return s, p, o
+    except ValueError:
+        return None
+
+
+def _match(term: SyntaxTerm, node: Node, bindings: dict[str, Node]) -> bool:
+    if isinstance(term, (Variable, BlankNode)):
+        key = term.name if isinstance(term, Variable) else "_:" + term.label
+        return bindings.setdefault(key, node) == node
+    if isinstance(term, TripleTerm):
+        return (
+            isinstance(node, RDFTripleTerm)
+            and _match(term.subject, node.subject, bindings)
+            and _match(term.predicate, node.predicate, bindings)
+            and _match(term.object, node.object, bindings)
+        )
+    return substitute_term(term, SolutionMapping()) == node
+
+
+def _constant(term: SyntaxTerm) -> Node | None:
+    return substitute_term(term, SolutionMapping()) if isinstance(term, (IRI, Literal)) else None
 
 
 def graphMatch(
-    graph: Graph, pattern: TriplePattern, active_graph: Optional[Graph] = None
-) -> List[SolutionMapping]:
-    """
-    Find all solution mappings that match a triple pattern against a graph.
-
-    From Section 5.1:
-    "graphMatch(G, tp) returns the set of all solution mappings μ such that
-    μ̂(tp) is a triple in G, where tp is a triple pattern."
-
-    Args:
-        graph: RDF graph to match against
-        pattern: Triple pattern to match
-        active_graph: Optional active graph for dataset queries
-
-    Returns:
-        List of solution mappings
-    """
-    solutions: List[SolutionMapping] = []
-
-    # Convert pattern terms to RDF nodes or keep as variables
-    def pattern_term(term):
-        """Convert AST term to RDF term or None (for variables)."""
-        if isinstance(term, Variable):
-            return None  # Will match any term
-        elif isinstance(term, IRI):
-            return URIRef(term.value)
-        elif isinstance(term, Literal):
-            if term.datatype:
-                dt = URIRef(term.datatype.value) if isinstance(term.datatype, IRI) else None
-                return RDFLiteral(term.value, datatype=dt)
-            elif term.language:
-                return RDFLiteral(term.value, lang=term.language)
-            else:
-                return RDFLiteral(term.value)
-        elif isinstance(term, BlankNode):
-            return BNode(term.label) if term.label else BNode()
-        elif isinstance(term, TripleTerm):
-            # RDF-star triple term: substitute (no variables to bind at match
-            # time here means treat it as ground); build the rdflib term if
-            # available, else a plain tuple. Unbound variables inside make it a
-            # wildcard we cannot match structurally, so fall back to None.
-            try:
-                s = pattern_term(term.subject)
-                p = pattern_term(term.predicate)
-                o = pattern_term(term.object)
-                if None in (s, p, o):
-                    return None
-                if RDFTripleTerm is not None:
-                    return RDFTripleTerm((s, p, o))
-                return (s, p, o)
-            except TypeError:
-                return None
-        elif isinstance(term, (InversePath, PathSequence)):
-            # Property paths need special evaluation
-            return term
-        else:
-            raise TypeError(f"Unknown term type: {type(term)}")
-
-    subj = pattern_term(pattern.subject)
-    pred = pattern_term(pattern.predicate)
-    obj = pattern_term(pattern.object)
-
-    # Check if predicate is a property path
+    graph: Graph, pattern: TriplePattern, active_graph: Graph | None = None
+) -> list[SolutionMapping]:
+    target = active_graph if active_graph is not None else graph
+    pred = pattern.predicate
     if isinstance(pred, (InversePath, PathSequence)):
-        return graphMatchWithPath(graph, pattern.subject, pred, pattern.object, active_graph)
-
-    # Query the graph
-    target_graph = active_graph if active_graph is not None else graph
-
-    positions = (
-        (pattern.subject, "s"),
-        (pattern.predicate, "p"),
-        (pattern.object, "o"),
-    )
-
-    for s, p, o in target_graph.triples((subj, pred, obj)):
-        matched = {"s": s, "p": p, "o": o}
-        bindings: dict = {}
-        consistent = True
-
-        # Bind each variable; if the same variable occurs in more than one
-        # position, every occurrence must match the same RDF term (spec:
-        # graphMatch returns only mu such that subst(mu, TP) is a triple in G).
-        for term, key in positions:
-            if isinstance(term, Variable):
-                value = matched[key]
-                if term.name in bindings and bindings[term.name] != value:
-                    consistent = False
-                    break
-                bindings[term.name] = value
-
-        if consistent:
-            solutions.append(SolutionMapping(bindings=bindings))
-
+        return graphMatchWithPath(target, pattern.subject, pred, pattern.object)
+    solutions = []
+    for s, p, o in target.triples(
+        (_constant(pattern.subject), _constant(pred), _constant(pattern.object))
+    ):
+        bindings: dict[str, Node] = {}
+        if (
+            _match(pattern.subject, s, bindings)
+            and _match(pred, p, bindings)
+            and _match(pattern.object, o, bindings)
+        ):
+            solutions.append(SolutionMapping(bindings))
     return solutions
 
 
 def graphMatchWithPath(
-    graph: Graph, subject_pattern, path, object_pattern, active_graph: Optional[Graph] = None
-) -> List[SolutionMapping]:
-    """
-    Match a triple pattern with a property path predicate.
-
-    Property paths allow matching patterns like:
-    - ex:parent/ex:parent (sequence - grandparent)
-    - ^ex:hasChild (inverse - parent)
-
-    Args:
-        graph: RDF graph to match against
-        subject_pattern: Subject term or variable
-        path: Property path (InversePath, PathSequence)
-        object_pattern: Object term or variable
-        active_graph: Optional active graph for dataset queries
-
-    Returns:
-        List of solution mappings
-    """
-    target_graph = active_graph if active_graph is not None else graph
-    solutions: List[SolutionMapping] = []
-
-    # Get all (start, end) pairs that satisfy the path
-    path_results = evaluate_path(target_graph, path)
-
-    for start_node, end_node in path_results:
-        bindings = {}
-
-        # Check if subject matches
-        if isinstance(subject_pattern, Variable):
-            bindings[subject_pattern.name] = start_node
-        else:
-            # Subject is a constant - check if it matches
-            subj_term = _ast_to_rdf(subject_pattern)
-            if subj_term != start_node:
-                continue
-
-        # Check if object matches
-        if isinstance(object_pattern, Variable):
-            # Repeated-variable consistency: if the object variable is the same
-            # as the subject variable, both endpoints must be the same term.
-            if object_pattern.name in bindings and bindings[object_pattern.name] != end_node:
-                continue
-            bindings[object_pattern.name] = end_node
-        else:
-            # Object is a constant - check if it matches
-            obj_term = _ast_to_rdf(object_pattern)
-            if obj_term != end_node:
-                continue
-
-        solutions.append(SolutionMapping(bindings=bindings))
-
+    graph: Graph,
+    subject_pattern: SyntaxTerm,
+    path: PropertyPath,
+    object_pattern: SyntaxTerm,
+    active_graph: Graph | None = None,
+) -> list[SolutionMapping]:
+    solutions = []
+    for s, o in evaluate_path(active_graph if active_graph is not None else graph, path):
+        bindings: dict[str, Node] = {}
+        if _match(subject_pattern, s, bindings) and _match(object_pattern, o, bindings):
+            solutions.append(SolutionMapping(bindings))
     return solutions
 
 
-def _ast_to_rdf(term) -> Optional[RDFTerm]:
-    """Convert AST term to RDF term."""
-    if isinstance(term, IRI):
-        return URIRef(term.value)
-    elif isinstance(term, Literal):
-        if term.datatype:
-            dt = URIRef(term.datatype.value) if isinstance(term.datatype, IRI) else None
-            return RDFLiteral(term.value, datatype=dt)
-        elif term.language:
-            return RDFLiteral(term.value, lang=term.language)
-        else:
-            return RDFLiteral(term.value)
-    elif isinstance(term, BlankNode):
-        return BNode(term.label) if term.label else BNode()
-    return None
-
-
-def evaluate_path(graph: Graph, path) -> Set[tuple]:
-    """
-    Evaluate a property path and return all (start, end) pairs.
-
-    Args:
-        graph: RDF graph
-        path: Property path to evaluate
-
-    Returns:
-        Set of (start_node, end_node) pairs that satisfy the path
-    """
+def evaluate_path(graph: Graph, path: PropertyPath) -> list[tuple[Node, Node]]:
+    """Keep one occurrence per route, including routes with equal endpoints."""
     if isinstance(path, IRI):
-        # Simple predicate path
-        pred = URIRef(path.value)
-        return {(s, o) for s, p, o in graph.triples((None, pred, None))}
-
-    elif isinstance(path, InversePath):
-        # Inverse path: ^p means follow p backwards
-        inner_results = evaluate_path(graph, path.path)
-        return {(end, start) for start, end in inner_results}
-
-    elif isinstance(path, PathSequence):
-        # Sequence path: p1/p2 means follow p1 then p2
-        if not path.elements:
-            return set()
-
-        # Start with first path element
-        current_results = evaluate_path(graph, path.elements[0])
-
-        # Chain through remaining elements
-        for element in path.elements[1:]:
-            next_step = evaluate_path(graph, element)
-            # Join: for each (a, b) in current and (b, c) in next_step, produce (a, c)
-            new_results = set()
-            next_step_dict = {}
-            for start, end in next_step:
-                if start not in next_step_dict:
-                    next_step_dict[start] = []
-                next_step_dict[start].append(end)
-
-            for start, mid in current_results:
-                if mid in next_step_dict:
-                    for end in next_step_dict[mid]:
-                        new_results.add((start, end))
-
-            current_results = new_results
-
-        return current_results
-
-    else:
-        raise TypeError(f"Unknown path type: {type(path)}")
-
-
-def _subst_with_bnodes(term, mu, bnode_map):
-    """Substitute a term, minting a fresh BNode for each distinct blank-node
-    label within one instantiation (shared across the triple, fresh per call)."""
-    if isinstance(term, BlankNode):
-        if bnode_map is None:
-            return substitute_term(term, mu)
-        if term.label not in bnode_map:
-            bnode_map[term.label] = BNode()
-        return bnode_map[term.label]
-    if isinstance(term, TripleTerm):
-        s = _subst_with_bnodes(term.subject, mu, bnode_map)
-        p = _subst_with_bnodes(term.predicate, mu, bnode_map)
-        o = _subst_with_bnodes(term.object, mu, bnode_map)
-        return _materialize_triple_term(s, p, o)
-    return substitute_term(term, mu)
-
-
-def substitute_triple_template(
-    template: TripleTemplate, mu: SolutionMapping, bnode_map: Optional[Dict] = None
-) -> Optional[tuple[RDFTerm, RDFTerm, RDFTerm]]:
-    """
-    Apply substitution to a triple template.
-
-    Returns a concrete RDF triple if all terms can be substituted,
-    None if any variable is unbound.
-
-    Args:
-        template: Triple template from rule head
-        mu: Solution mapping
-        bnode_map: Per-instantiation map from blank-node label to a fresh BNode.
-            The engine passes a fresh dict for each solution mapping so that a
-            head blank node is fresh per generated triple (spec requirement),
-            while multiple occurrences of the same label within one
-            instantiation refer to the same node. If None, blank nodes reuse
-            their (parse-time) label deterministically.
-
-    Returns:
-        Tuple of (subject, predicate, object) RDF terms, or None
-    """
-    try:
-        subj = _subst_with_bnodes(template.subject, mu, bnode_map)
-        pred = _subst_with_bnodes(template.predicate, mu, bnode_map)
-        obj = _subst_with_bnodes(template.object, mu, bnode_map)
-        return (subj, pred, obj)
-    except ValueError:
-        # Variable not bound
-        return None
+        return [(s, o) for s, _, o in graph.triples((None, URIRef(path.value), None))]
+    if isinstance(path, InversePath):
+        return [(o, s) for s, o in evaluate_path(graph, path.path)]
+    current = evaluate_path(graph, path.elements[0])
+    for part in path.elements[1:]:
+        index: dict[Node, list[Node]] = {}
+        for s, o in evaluate_path(graph, part):
+            index.setdefault(s, []).append(o)
+        current = [(s, o) for s, m in current for o in index.get(m, [])]
+    return current
 
 
 def join(omega1: List[SolutionMapping], omega2: List[SolutionMapping]) -> List[SolutionMapping]:
@@ -539,7 +304,7 @@ def extend(mu: SolutionMapping, var: Variable, value: RDFTerm) -> SolutionMappin
     """
     Extend a solution mapping with a new variable binding.
 
-    Used for BIND operations in rule bodies.
+    Used for SET operations in rule bodies.
 
     Args:
         mu: Existing solution mapping
@@ -550,4 +315,4 @@ def extend(mu: SolutionMapping, var: Variable, value: RDFTerm) -> SolutionMappin
         New solution mapping with additional binding
     """
     new_bindings = {**mu.bindings, var.name: value}
-    return SolutionMapping(bindings=new_bindings)
+    return SolutionMapping(bindings=new_bindings, bnodes=mu.bnodes)
