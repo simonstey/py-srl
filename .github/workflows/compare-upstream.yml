@@ -1,5 +1,9 @@
 name: Review upstream SPARQL-RL changes
 
+# Weekly: compare the pinned mirror with w3c/data-shapes and run the current upstream
+# suite against this implementation. A difference or a failure opens, or comments on,
+# one tracking issue. Nothing is changed in the repository.
+
 on:
   schedule:
     - cron: "20 6 * * 1"
@@ -7,29 +11,89 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   compare:
     runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
     steps:
+      # The suite below is third-party input. Keep no token on disk while it runs.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: w3c/data-shapes
           ref: gh-pages
           path: upstream
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
-      - name: Compare the draft, grammar, changelog and test suite
+      - run: uv sync --locked --extra dev
+      - name: Compare the draft, grammar, changelog and test suite with the pin
+        id: drift
         shell: bash
         run: |
           set -o pipefail
-          git -C upstream rev-parse HEAD | tee comparison.txt
-          python scripts/sync_w3c.py upstream --compare HEAD | tee -a comparison.txt
+          echo "revision=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          status=0
+          uv run python scripts/sync_w3c.py upstream --compare HEAD | tee comparison.txt || status=$?
+          echo "changed=$status" >> "$GITHUB_OUTPUT"
+      - name: Run the upstream suite against this implementation
+        id: suite
+        shell: bash
+        env:
+          REVISION: ${{ steps.drift.outputs.revision }}
+        run: |
+          set -o pipefail
+          status=0
+          uv run python tests/run_shacl_rules_tests.py \
+            --test-suite-path upstream/shacl12-test-suite \
+            --suite-revision "$REVISION" \
+            -o upstream-report/report.ttl 2>&1 | tee results.txt || status=$?
+          echo "failed=$status" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: upstream-comparison
-          path: comparison.txt
+          path: |
+            comparison.txt
+            results.txt
+            upstream-report/
+      - name: Open or update the tracking issue
+        if: steps.drift.outputs.changed != '0' || steps.suite.outputs.failed != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.drift.outputs.revision }}
+        shell: bash
+        run: |
+          {
+            echo "Upstream \`w3c/data-shapes\` is at \`$REVISION\`."
+            echo
+            echo "### Changes since the pinned revision"
+            echo
+            echo '```'
+            head -c 20000 comparison.txt | tr -d '`'
+            echo '```'
+            echo
+            echo "### This implementation against the upstream suite"
+            echo
+            echo '```'
+            tail -n 40 results.txt | tr -d '`'
+            echo '```'
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "See docs/conformance.md for how to move the pin."
+          } > issue.md
+          title="Upstream SPARQL-RL suite changed"
+          number=$(gh issue list --state open --search "in:title \"$title\"" \
+            --json number --jq '.[0].number // empty')
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body-file issue.md
+          else
+            gh issue create --title "$title" --body-file issue.md
+          fi

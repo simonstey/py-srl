@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -31,37 +29,20 @@ jobs:
         with:
           node-version: "22"
       - run: uv sync --locked --extra dev
+      - name: Committed EARL report matches a fresh run
+        run: uv run python tests/run_shacl_rules_tests.py --check report.ttl
       - name: Generate and gate the three reports
-        run: uv run python tests/run_shacl_rules_tests.py -o report.ttl --include-extensions --include-legacy
+        run: uv run python tests/run_shacl_rules_tests.py -o conformance/report.ttl --include-extensions --include-legacy
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: conformance-${{ matrix.os }}
-          path: |
-            report.ttl
-            report.md
-            report.html
+          path: conformance/
       - run: uv run python scripts/check_browser.py tests/browser/srl-engine@0.2.0-rc.1.mjs
       - run: uv run pytest --cov=srl --cov-report=term-missing
       - run: uv run black --check src tests
       - run: uv run isort --check-only src tests
       - run: uv run mypy src
       - run: uv build
-      - run: uv run python scripts/check_wheel.py
-
-  publish:
-    needs: conformance
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: conformance-ubuntu-latest
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            report.ttl
-            report.md
-            report.html
+      - name: Official suite against the isolated wheel
+        run: uv run python scripts/check_wheel.py --conformance wheel-report
