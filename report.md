@@ -1,8 +1,8 @@
-# shacl-rules — SPARQL 1.2 RL conformance report (11 December 2026, f8f2489a)
+# shacl-rules — SPARQL 1.2 RL conformance report (11 December 2026, 6c5ff040)
 
-Python implementation · shacl-rules 0.1.6.dev1+g60296946c.d20261214
+Python implementation · shacl-rules 0.1.6.dev16+gd5921374c.d20261214
 
-[Specification](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl) and [test suite](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/shacl12-test-suite/tests/sparql-rl) at `f8f2489a46b16bb4ea799b40c4c9b09acbdfff60`
+[Specification](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/sparql12-rl) and [test suite](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/shacl12-test-suite/tests/sparql-rl) at `6c5ff04017834bc6db71dec88bdbbb02402a4e5c`
 
 **Generated:** 2026-12-14
 
@@ -6057,8 +6057,8 @@ PREFIX :    <http://example/>
 **inferred (actual):**
 
 ```
-:t1 :summary ( :ok 1 ),
-        ( :bad 2 ) .
+:t1 :summary ( :bad 2 ),
+        ( :ok 1 ) .
 ```
 
 </details>
@@ -6736,8 +6736,8 @@ PREFIX : <http://example/>
 ```
 :table :cols ( "?u" "?w" "?n" ) ;
     :row ( :b "B" 2 ),
-        ( :c "C" 2 ),
-        ( :a "A" 2 ) .
+        ( :a "A" 2 ),
+        ( :c "C" 2 ) .
 ```
 
 </details>
