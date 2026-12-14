@@ -5,11 +5,11 @@ PREFIX ex: <http://example.org/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 
 # Identify childless people
-IF {
+RULE {
+    ?person ex:isChildless true .
+} WHERE {
     ?person rdf:type ex:Person .
     NOT {
         ?person ex:hasChild ?child .
     }
-} THEN {
-    ?person ex:isChildless true .
 }

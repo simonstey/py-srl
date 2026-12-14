@@ -1,5 +1,6 @@
 # tests/test_shapes_targets.py
 from rdflib import Graph, URIRef
+
 from srl.shapes.model import load_shape
 from srl.shapes.targets import focus_nodes
 

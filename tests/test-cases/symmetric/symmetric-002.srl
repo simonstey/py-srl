@@ -1,6 +1,6 @@
 PREFIX : <http://example.org/>
 
-(:marriedTo) SYMMETRIC
+RULE { ?y :marriedTo ?x } WHERE { ?x :marriedTo ?y }
 
 # Also derive spouse relationship
 RULE { ?x :spouseOf ?y } WHERE { ?x :marriedTo ?y }

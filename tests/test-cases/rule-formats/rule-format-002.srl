@@ -5,9 +5,9 @@ PREFIX ex: <http://example.org/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 
 # Type inference based on property
-IF {
+RULE {
+    ?person rdf:type ex:Person .
+} WHERE {
     ?person ex:age ?age .
     ?person ex:name ?name .
-} THEN {
-    ?person rdf:type ex:Person .
 }

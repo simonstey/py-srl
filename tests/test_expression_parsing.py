@@ -6,10 +6,10 @@ nodes in the AST.
 """
 
 from srl.ast.nodes import (
+    IRI,
     BinaryOp,
     BinaryOperator,
     ConditionExpression,
-    IRI,
     Literal,
     Variable,
 )

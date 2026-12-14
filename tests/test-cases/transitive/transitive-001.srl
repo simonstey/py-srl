@@ -8,6 +8,3 @@ RULE { ?x :ancestorOf ?z } WHERE {
     ?x :ancestorOf ?y .
     ?y :ancestorOf ?z
 }
-
-# Shorthand declaration
-TRANSITIVE(:ancestorOf)

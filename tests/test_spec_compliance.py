@@ -10,8 +10,8 @@ import warnings
 import pytest
 from rdflib import Graph
 from rdflib import Literal as RDFLiteral
-from rdflib import Namespace, URIRef
-from rdflib.namespace import RDF, XSD
+from rdflib import Namespace, URIRef, namespace
+from rdflib.namespace import RDF
 
 from srl.ast import (
     IRI,
@@ -40,7 +40,7 @@ from srl.engine.solutions import SolutionMapping, graphMatch, join, merge
 from srl.parser import ParseError, SRLParser
 
 EX = Namespace("http://example.org/")
-XSD_INT = URIRef(str(XSD) + "int")
+XSD_INT = URIRef(str(namespace.XSD) + "int")
 
 
 def parse(text):
@@ -82,7 +82,10 @@ def test_datalog_form_removed():
 
 def test_symmetric_postfix_only():
     """H10: postfix ( iri ) SYMMETRIC parses; prefix SYMMETRIC( iri ) rejected."""
-    parse("PREFIX : <http://example/>\n(:knows) SYMMETRIC")
+    with pytest.raises(ParseError):
+        parse("PREFIX : <http://example/>\n(:knows) SYMMETRIC")
+    with pytest.warns(DeprecationWarning):
+        SRLParser(legacy=True).parse("PREFIX : <http://example/>\n(:knows) SYMMETRIC")
     with pytest.raises(ParseError):
         parse("PREFIX : <http://example/>\nSYMMETRIC(:knows)")
 
@@ -301,11 +304,11 @@ def test_three_valued_logic_error_propagation():
     from srl.ast import BinaryOp, BinaryOperator
     from srl.ast import Literal as Lit
 
-    false_lit = Lit(value="false", datatype=IRI(str(XSD) + "boolean"))
+    false_lit = Lit(value="false", datatype=IRI(str(namespace.XSD) + "boolean"))
     err = BinaryOp(
         operator=BinaryOperator.GT,
         left=Variable("unbound"),
-        right=Lit(value="5", datatype=IRI(str(XSD) + "integer")),
+        right=Lit(value="5", datatype=IRI(str(namespace.XSD) + "integer")),
     )
     expr = BinaryOp(operator=BinaryOperator.OR, left=false_lit, right=err)
     assert eval_expr(expr, _mu()) is None
@@ -313,7 +316,7 @@ def test_three_valued_logic_error_propagation():
 
 def test_datetime_accessors():
     """Eight [121] datetime accessors compute values."""
-    dt = RDFLiteral("2020-05-17T12:34:56", datatype=URIRef(str(XSD) + "dateTime"))
+    dt = RDFLiteral("2020-05-17T12:34:56", datatype=URIRef(str(namespace.XSD) + "dateTime"))
     assert str(builtin_year([dt])) == "2020"
     assert str(builtin_month([dt])) == "5"
     assert str(builtin_hours([dt])) == "12"
@@ -328,7 +331,7 @@ def test_value_equality_language_tags():
 
 def test_round_half_up():
     """ROUND rounds half toward positive infinity, preserving datatype."""
-    dec = URIRef(str(XSD) + "decimal")
+    dec = URIRef(str(namespace.XSD) + "decimal")
     assert str(builtin_round([RDFLiteral("2.5", datatype=dec)])) == "3.0"
     assert str(builtin_round([RDFLiteral("0.5", datatype=dec)])) == "1.0"
 

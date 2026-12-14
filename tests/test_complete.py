@@ -5,7 +5,8 @@ Tests the complete pipeline: parsing SRL → evaluating rules → generating inf
 """
 
 import logging
-from rdflib import Graph, Namespace, Literal
+
+from rdflib import Graph, Literal, Namespace
 
 from srl.engine import RuleEngine
 from srl.parser import SRLParser
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 def test_simple_inference():
     """Test 1: Simple inference rule: parent → ancestor"""
     logger.info("Starting Test 1: Simple inference rule")
-    
+
     srl_text = """
     PREFIX ex: <http://example.org/>
 
@@ -28,26 +29,26 @@ def test_simple_inference():
         ?x ex:parent ?y .
     }
     """
-    
+
     # Parse the rule
     parser = SRLParser()
     rule_set = parser.parse(srl_text)
     logger.info(f"Parsed rule set: {len(rule_set.rules)} rule(s)")
-    
+
     # Create test data
     data_graph = Graph()
     data_graph.bind("ex", EX)
     data_graph.add((EX.Alice, EX.parent, EX.Bob))
     data_graph.add((EX.Bob, EX.parent, EX.Charlie))
-    
+
     logger.info(f"Data graph: {len(data_graph)} triple(s)")
-    
+
     # Evaluate rules
     engine = RuleEngine(rule_set)
     result_graph = engine.evaluate(data_graph, inplace=False)
-    
+
     logger.info(f"Result graph: {len(result_graph)} triple(s)")
-    
+
     # Verify expected inferences
     assert (EX.Alice, EX.ancestor, EX.Bob) in result_graph
     assert (EX.Bob, EX.ancestor, EX.Charlie) in result_graph
@@ -57,7 +58,7 @@ def test_simple_inference():
 def test_transitive_closure():
     """Test 2: Transitive closure: ancestor → ancestor"""
     logger.info("Starting Test 2: Transitive closure")
-    
+
     srl_text = """
     PREFIX ex: <http://example.org/>
 
@@ -76,26 +77,26 @@ def test_transitive_closure():
         ?y ex:ancestor ?z .
     }
     """
-    
+
     parser = SRLParser()
     rule_set = parser.parse(srl_text)
     logger.info(f"Parsed rule set: {len(rule_set.rules)} rule(s)")
-    
+
     # Create test data with longer chain
     data_graph = Graph()
     data_graph.bind("ex", EX)
     data_graph.add((EX.Alice, EX.parent, EX.Bob))
     data_graph.add((EX.Bob, EX.parent, EX.Charlie))
     data_graph.add((EX.Charlie, EX.parent, EX.Diana))
-    
+
     logger.info(f"Data graph: {len(data_graph)} triple(s)")
-    
+
     # Evaluate rules
     engine = RuleEngine(rule_set)
     result_graph = engine.evaluate(data_graph, inplace=False)
-    
+
     logger.info(f"Result graph: {len(result_graph)} triple(s)")
-    
+
     # Verify transitive closure
     assert (EX.Alice, EX.ancestor, EX.Bob) in result_graph
     assert (EX.Alice, EX.ancestor, EX.Charlie) in result_graph
@@ -109,7 +110,7 @@ def test_transitive_closure():
 def test_filter_condition():
     """Test 3: Rule with FILTER condition"""
     logger.info("Starting Test 3: Rule with FILTER condition")
-    
+
     srl_text = """
     PREFIX ex: <http://example.org/>
 
@@ -120,26 +121,26 @@ def test_filter_condition():
         FILTER (?age >= 18)
     }
     """
-    
+
     parser = SRLParser()
     rule_set = parser.parse(srl_text)
     logger.info(f"Parsed rule set: {len(rule_set.rules)} rule(s)")
-    
+
     # Create test data
     data_graph = Graph()
     data_graph.bind("ex", EX)
     data_graph.add((EX.Alice, EX.age, Literal(25)))
     data_graph.add((EX.Bob, EX.age, Literal(16)))
     data_graph.add((EX.Charlie, EX.age, Literal(30)))
-    
+
     logger.info(f"Data graph: {len(data_graph)} triple(s)")
-    
+
     # Evaluate rules
     engine = RuleEngine(rule_set)
     result_graph = engine.evaluate(data_graph, inplace=False)
-    
+
     logger.info(f"Result graph: {len(result_graph)} triple(s)")
-    
+
     # Verify filter worked
     assert (EX.Alice, EX.isAdult, Literal(True)) in result_graph
     assert (EX.Charlie, EX.isAdult, Literal(True)) in result_graph
@@ -162,11 +163,11 @@ def test_bind_assignment():
         SET(?fullName := CONCAT(?first, " ", ?last))
     }
     """
-    
+
     parser = SRLParser()
     rule_set = parser.parse(srl_text)
     logger.info(f"Parsed rule set: {len(rule_set.rules)} rule(s)")
-    
+
     # Create test data
     data_graph = Graph()
     data_graph.bind("ex", EX)
@@ -174,15 +175,15 @@ def test_bind_assignment():
     data_graph.add((EX.Person1, EX.lastName, Literal("Doe")))
     data_graph.add((EX.Person2, EX.firstName, Literal("Jane")))
     data_graph.add((EX.Person2, EX.lastName, Literal("Smith")))
-    
+
     logger.info(f"Data graph: {len(data_graph)} triple(s)")
-    
+
     # Evaluate rules
     engine = RuleEngine(rule_set)
     result_graph = engine.evaluate(data_graph, inplace=False)
-    
+
     logger.info(f"Result graph: {len(result_graph)} triple(s)")
-    
+
     # Verify SET worked
     assert (EX.Person1, EX.fullName, Literal("John Doe")) in result_graph
     assert (EX.Person2, EX.fullName, Literal("Jane Smith")) in result_graph

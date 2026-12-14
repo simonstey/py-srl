@@ -1,13 +1,15 @@
 """Test FILTER evaluation."""
 
 import logging
-from rdflib import Graph, Namespace, Literal
+
+from rdflib import Graph, Literal, Namespace
 
 from srl.engine import RuleEngine
 from srl.parser import SRLParser
 
 logger = logging.getLogger(__name__)
 EX = Namespace("http://example.org/")
+
 
 def test_filter_evaluation():
     """Test that FILTER correctly filters solution mappings."""
@@ -42,8 +44,8 @@ def test_filter_evaluation():
     # Check expected results
     assert (EX.Alice, EX.isAdult, Literal(True)) in result
     assert (EX.Charlie, EX.isAdult, Literal(True)) in result
-    
+
     # Check negative result (Bob is 16)
     assert (EX.Bob, EX.isAdult, Literal(True)) not in result
-    
+
     logger.info("Filter evaluation test passed.")

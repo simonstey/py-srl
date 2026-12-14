@@ -1,7 +1,8 @@
 # tests/test_shapes_model.py
-from rdflib import Graph
-from srl.shapes.model import load_shape, NodeShape, UnsupportedShapeFeatureError
 import pytest
+from rdflib import Graph
+
+from srl.shapes.model import NodeShape, UnsupportedShapeFeatureError, load_shape
 
 SHAPES = """
 @prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -14,11 +15,14 @@ ex:PersonShape a sh:NodeShape ;
 
 
 def _g():
-    g = Graph(); g.parse(data=SHAPES, format="turtle"); return g
+    g = Graph()
+    g.parse(data=SHAPES, format="turtle")
+    return g
 
 
 def test_load_shape_targets_and_property():
     from rdflib import URIRef
+
     s = load_shape(_g(), URIRef("http://example.org/PersonShape"))
     assert isinstance(s, NodeShape)
     assert any(t[0] == "targetClass" for t in s.targets)
@@ -29,9 +33,14 @@ def test_load_shape_targets_and_property():
 
 def test_unsupported_feature_raises():
     g = Graph()
-    g.parse(data=SHAPES + """
+    g.parse(
+        data=SHAPES
+        + """
 ex:BadShape a sh:NodeShape ; sh:targetNode ex:x ; sh:closed true .
-""", format="turtle")
+""",
+        format="turtle",
+    )
     from rdflib import URIRef
+
     with pytest.raises(UnsupportedShapeFeatureError):
         load_shape(g, URIRef("http://example.org/BadShape"))

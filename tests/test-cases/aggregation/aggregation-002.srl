@@ -1,7 +1,2 @@
 PREFIX : <http://example.org/>
-PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-
-RULE { ?x :age ?age } WHERE {
-    ?x :birthYear ?year .
-    SET(?age := (2024 - ?year))
-}
+RULE { :all :earliest ?year } WHERE { GROUP { ?p :birthYear ?y } [ ?year := MIN(?y) ] }

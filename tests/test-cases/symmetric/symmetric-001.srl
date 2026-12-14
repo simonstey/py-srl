@@ -1,6 +1,5 @@
 PREFIX : <http://example.org/>
 
-(:friendOf) SYMMETRIC
 
 # If someone is your friend, you are their friend
 RULE { ?y :friendOf ?x } WHERE { ?x :friendOf ?y }

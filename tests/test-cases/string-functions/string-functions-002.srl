@@ -3,7 +3,7 @@ PREFIX : <http://example.org/>
 # Find valid email addresses
 RULE { ?person :hasValidEmail true } WHERE {
     ?person :email ?email .
-    FILTER(REGEX(?email, "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\\\.[a-zA-Z]{2,}$"))
+    FILTER(REGEX(?email, "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"))
 }
 
 # Find US phone numbers

@@ -1,5 +1,5 @@
 PREFIX : <http://example.org/>
 
-TRANSITIVE(:partOf)
+RULE { ?x :partOf ?z } WHERE { ?x :partOf/:partOf ?z }
 
 RULE { ?x :containedIn ?y } WHERE { ?x :partOf ?y }
