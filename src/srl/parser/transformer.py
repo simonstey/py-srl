@@ -514,7 +514,7 @@ class SRLTransformer(Transformer):
     # ------------------------------------------------------------------
 
     def _make_collection(self, elem_nodes: list) -> _Node:
-        """[42]/[64]/[78] ``( e1 .. en )`` -> rdf:first/rdf:rest/rdf:nil chain.
+        """[40]/[62]/[77] ``( e1 .. en )`` -> rdf:first/rdf:rest/rdf:nil chain.
 
         Head is the first fresh blank node; the empty ``()`` never reaches here
         (it lexes as NIL -> rdf:nil).
@@ -538,7 +538,7 @@ class SRLTransformer(Transformer):
     collection_pattern = collection_data
 
     def triples_node_data(self, items: list) -> object:
-        """[38]/[60]/[74] pass through the collection / bnode-list ``_Node``."""
+        """[38]/[60]/[75] pass through the collection / bnode-list ``_Node``."""
         return items[0]
 
     triples_node_template = triples_node_data
@@ -552,7 +552,7 @@ class SRLTransformer(Transformer):
     property_list_pattern = property_list_data
 
     def _make_bnode_property_list(self, pairs: list) -> _Node:
-        """[41]/[63]/[77] ``[ p o ; ... ]`` -> fresh bnode subject + its triples.
+        """[39]/[61]/[76] ``[ p o ; ... ]`` -> fresh bnode subject + its triples.
 
         The empty ``[]`` never reaches here (it lexes as ANON).
         """
@@ -627,7 +627,7 @@ class SRLTransformer(Transformer):
     reified_triple_block_pattern = reified_triple_block_data
 
     def annotation_data(self, items: list) -> object:
-        """[41]/[63]/[77] ordered annotation list on an object.
+        """[41]/[63]/[78] ordered annotation list on an object.
 
         Entries are ('reifier', id | None) and ('block', pairs), applied by
         ``_expand_annotations`` once the enclosing (s, p, o) is known.
@@ -638,7 +638,7 @@ class SRLTransformer(Transformer):
     annotation_pattern = annotation_data
 
     def annotation_block_data(self, items: list) -> object:
-        """[42]/[64]/[78] ``{| p o ; ... |}`` -> ('block', pairs)."""
+        """[42]/[64]/[79] ``{| p o ; ... |}`` -> ('block', pairs)."""
         return ("block", items[0])
 
     annotation_block_template = annotation_block_data

@@ -1,8 +1,17 @@
 {
   "upstream": "https://github.com/w3c/data-shapes",
-  "revision": "f8f2489a46b16bb4ea799b40c4c9b09acbdfff60",
+  "revision": "6c5ff04017834bc6db71dec88bdbbb02402a4e5c",
   "synchronized": "2026-12-14",
   "license": "https://www.w3.org/copyright/software-license-2023/",
+  "files": 538,
+  "entries": {
+    "syntax": 212,
+    "wellformed": 86,
+    "stratification": 21,
+    "eval": 66,
+    "eval2": 4,
+    "examples": 5
+  },
   "sha256": {
     "shacl12-test-suite/tests/sparql-rl/README.md": "2e9f9b2d64134d1f0690b9c5f5e97e9b6f0bdb1964143b3df131938fb4a5da6d",
     "shacl12-test-suite/tests/sparql-rl/eval/data-01.ttl": "2e352ab02dd3401b9f0c50bd3ad4a359afca2b404112686206ac3345756fb342",
@@ -543,7 +552,7 @@
     "shacl12-test-suite/tests/sparql-rl/wellformed/wellformed-inuse-bad-05.srl": "a6f1b047d3a32393be74ed2d8a8802b783ec5c9c1da554f22f725bf99346421c",
     "shacl12-test-suite/tests/sparql-rl/wellformed/wellformed-inuse-bad-06.srl": "8de78e2cac1a7eeaba6f8bd03556b0dfcc15ed74767b46c9c21c258497201bbf",
     "sparql12-rl/CHANGES.md": "ed63676e815f96e90a546b70693cefcd01e4984985c93b86fcd70ccbdf99004a",
-    "sparql12-rl/index.html": "30b80467f8d03160e90ef2f2cea704a0d9b0406510a330f566d8ae879a2deaf9",
-    "sparql12-rl/sparql-rl-grammar.bnf": "05bfd6da8c9e94469e0295dea2a66ffb738584dadaa8fe1a9fc4c52fb0281453"
+    "sparql12-rl/index.html": "465f3b367f7e5eb02efb8e78a65f73afe4b30dd7e5cd1778cd864319b472f5dc",
+    "sparql12-rl/sparql-rl-grammar.bnf": "73e0c13eda767f68ced2f00ca861a35d14b0899fb5ad638ab2d95efff48a6ff6"
   }
 }

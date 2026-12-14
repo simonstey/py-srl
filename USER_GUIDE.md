@@ -1,6 +1,6 @@
 # SPARQL 1.2 RL user guide
 
-This guide covers the [11 December 2026 draft](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl). Install the checkout with `uv sync --extra dev`. Run the examples below from the repository root.
+This guide covers the [11 December 2026 draft](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/sparql12-rl). Install the checkout with `uv sync --extra dev`. Run the examples below from the repository root.
 
 ## Write a rule document
 

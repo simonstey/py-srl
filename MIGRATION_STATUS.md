@@ -1,6 +1,6 @@
 # SPARQL 1.2 RL migration
 
-The implementation targets the [11 December 2026 Editor’s Draft](https://github.com/w3c/data-shapes/tree/f8f2489a46b16bb4ea799b40c4c9b09acbdfff60/sparql12-rl). The W3C checkout is pinned to `f8f2489a46b16bb4ea799b40c4c9b09acbdfff60`. The pre-migration Python implementation and its previous mirror are reproducible at `6029694`.
+The implementation targets the [11 December 2026 Editor’s Draft](https://github.com/w3c/data-shapes/tree/6c5ff04017834bc6db71dec88bdbbb02402a4e5c/sparql12-rl). The W3C checkout is pinned to `6c5ff04017834bc6db71dec88bdbbb02402a4e5c`. The pre-migration Python implementation and its previous mirror are reproducible at `6029694`.
 
 | Phase | State | Verification evidence |
 |---|---|---|

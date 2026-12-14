@@ -1,4 +1,4 @@
-// SPARQL 1.2 RL §7, 11 December 2026 (data-shapes f8f2489a).
+// SPARQL 1.2 RL §7, 11 December 2026 (data-shapes 6c5ff040).
 // https://w3c.github.io/data-shapes/sparql12-rl/sparql-rl-grammar.bnf
 // LALR factoring keeps ground data, head templates and body paths separate.
 
@@ -154,7 +154,7 @@ object_list_pattern: object_pattern ("," object_pattern)*
 // [73]
 object_pattern: graph_node_pattern annotation_pattern
 
-// [79]
+// [74]
 graph_node_pattern: var_or_rdf_term | triples_node_pattern | reified_triple
 
 // [88]
@@ -464,19 +464,19 @@ reified_triple_block_template: reified_triple property_list_template
 // [70]
 property_list_pattern: property_list_not_empty_pattern?
 
-// [74]
+// [75]
 triples_node_pattern: collection_pattern | blank_node_property_list_pattern
 
-// [75]
+// [76]
 blank_node_property_list_pattern: "[" property_list_not_empty_pattern "]"
 
-// [76]
+// [77]
 collection_pattern: "(" graph_node_pattern+ ")"
 
-// [77]
+// [78]
 annotation_pattern: (reifier | annotation_block_pattern)*
 
-// [78]
+// [79]
 annotation_block_pattern: "{|" property_list_not_empty_pattern "|}"
 
 // [68]
