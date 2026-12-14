@@ -29,6 +29,7 @@ uv run python scripts/check_wheel.py --conformance wheel-report
 uv run pytest -m w3c
 uv run python tests/run_shacl_rules_tests.py --check report.ttl
 uv run python tests/run_shacl_rules_tests.py -o report.ttl --include-extensions --include-legacy
+uv run python scripts/preview_w3c_page.py ../data-shapes --others
 uv run python scripts/check_browser.py tests/browser/srl-engine@0.2.0-rc.1.mjs
 uv run srl parse examples/worked.srl
 uv run srl analyze examples/worked.srl --show-layers
@@ -45,6 +46,12 @@ Keep all 394 W3C entries at their intended validation stages. The root reports a
 - A failing official test goes into `tests/w3c-expected-failures.json` with a reason, or gets fixed. The gate fails on an unlisted failure and on a listed test that passes.
 - Read counts and the pinned revision from `tests/w3c-baseline.json` (`runner.BASELINE`). Never hard-code them.
 - Releases: push a `v*` tag. `release.yml` runs the suite against the built wheel and prepares a draft release. PyPI upload and the W3C pull request are manual.
+- Report versions come from hatch-vcs: a dev string off a tag, a clean one on a `v*` tag. `--project-version` overrides it.
+- Sibling `../data-shapes`: `git fetch origin gh-pages` only. The scripts read git objects (`origin/gh-pages`), so never move its working tree.
+- After a pin move, `git grep <old short hash>` must be empty outside `report.*` and the fixtures. Six documents and the `grammar.lark` header cite the pinned commit.
+- CI runs Black and isort on `src tests` only. Format `scripts/` yourself.
+- rdflib normalizes `xsd:dateTime` lexicals when read back (`Z` becomes `+00:00`). Assert lexical forms on the Turtle text.
+- Workflows: validate YAML with `uv run --no-project --with pyyaml python`. `workflow_dispatch` only works once the file is on `main`.
 - `scripts/check_browser.py` needs Node on PATH. `scripts/build_playground.py` needs a sibling `../shacl-rules` checkout. `scripts/sync_w3c.py` needs a `w3c/data-shapes` checkout.
 - `conformance-report.yml` runs these checks on every pull request, on Ubuntu and Windows.
 
@@ -68,5 +75,6 @@ Keep all 394 W3C entries at their intended validation stages. The root reports a
 ## Conventions
 
 - **Conventional commits** always (`feat:`, `fix:`, `docs:`, `test:`, ...).
+- Regenerated `report.*` files go in their own `chore(report):` commit.
 - Strict typing: annotate everything; `Any` only for dynamically-typed expression-evaluation results.
 - Debug parse issues with `scripts/debug_parser.py` (Lark tree) and `scripts/debug_transform.py` (AST); or `srl -v parse` for AST detail.
